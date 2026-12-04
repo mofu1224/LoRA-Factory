@@ -128,9 +128,58 @@ def test_navigation_buttons_follow_the_current_page(qtbot: Any) -> None:
     assert not window.dataset_button.isChecked()
 
 
-def test_project_editor_detects_flux_and_requires_its_components(
+def test_project_editor_detects_anima_and_requires_its_components(
     qtbot: Any, tmp_path: Path
 ) -> None:
+    model = tmp_path / "anima-base-v1.0.safetensors"
+    save_file(
+        {
+            "net.blocks.0.self_attn.q_proj.weight": np.zeros((1,), dtype=np.float32),
+            "net.llm_adapter.out_proj.weight": np.zeros((1,), dtype=np.float32),
+        },
+        model,
+    )
+    window = _window(qtbot, ShellController())
+    window.show()
+    editor = window.project_editor
+    editor.lora_name.setText("Anima LoRA")
+    editor.trigger_token.setText("anima_token")
+    editor.base_model.setText(str(model))
+    editor.refresh_model_inspection()
+    editor.add_training_paths((tmp_path,))
+    editor.output_folder.setText(str(tmp_path / "out"))
+    editor.select_gpu_automatically()
+
+    assert "Family: Anima" in editor.model_summary.text()
+    assert "flow" in editor.model_summary.text()
+    for role in (ComponentRole.QWEN3, ComponentRole.VAE):
+        assert editor._component_rows[role].isVisible()
+    assert not editor.prediction_type.isVisible()
+
+    editor.validate_and_start()
+    assert "needs" in editor.validation_message.text()
+    assert "Qwen3" in editor.validation_message.text()
+
+    for role in (ComponentRole.QWEN3, ComponentRole.VAE):
+        component = tmp_path / f"{role.value}.safetensors"
+        component.write_bytes(b"x")
+        editor._component_inputs[role].setText(str(component))
+    with qtbot.waitSignal(editor.start_requested, timeout=1000) as emitted:
+        editor.validate_and_start()
+    config = emitted.args[0]
+    assert isinstance(config, ProjectConfig)
+    assert config.model_family is None
+    assert config.prediction_type is None
+    assert config.model_components.qwen3 == tmp_path / "qwen3.safetensors"
+
+    editor.clear_form()
+    assert editor._component_inputs[ComponentRole.QWEN3].text() == ""
+    editor.load_project(config.model_dump(mode="json"))
+    assert editor._component_inputs[ComponentRole.VAE].text() == str(tmp_path / "vae.safetensors")
+    assert editor.selected_family() is ModelFamily.ANIMA
+
+
+def test_project_editor_explains_out_of_scope_models(qtbot: Any, tmp_path: Path) -> None:
     model = tmp_path / "flux1-dev.safetensors"
     save_file(
         {
@@ -140,43 +189,15 @@ def test_project_editor_detects_flux_and_requires_its_components(
         model,
     )
     window = _window(qtbot, ShellController())
-    window.show()
     editor = window.project_editor
-    editor.lora_name.setText("Flux LoRA")
-    editor.trigger_token.setText("flux_token")
     editor.base_model.setText(str(model))
     editor.refresh_model_inspection()
-    editor.add_training_paths((tmp_path,))
-    editor.output_folder.setText(str(tmp_path / "out"))
-    editor.select_gpu_automatically()
 
-    assert "Family: FLUX.1" in editor.model_summary.text()
-    assert "flow" in editor.model_summary.text()
-    for role in (ComponentRole.CLIP_L, ComponentRole.T5XXL, ComponentRole.AE):
-        assert editor._component_rows[role].isVisible()
-    assert not editor._component_rows[ComponentRole.GEMMA2].isVisible()
-    assert not editor.prediction_type.isVisible()
-
-    editor.validate_and_start()
-    assert "needs" in editor.validation_message.text()
-    assert "T5-XXL" in editor.validation_message.text()
-
-    for role in (ComponentRole.CLIP_L, ComponentRole.T5XXL, ComponentRole.AE):
-        component = tmp_path / f"{role.value}.safetensors"
-        component.write_bytes(b"x")
-        editor._component_inputs[role].setText(str(component))
-    with qtbot.waitSignal(editor.start_requested, timeout=1000) as emitted:
-        editor.validate_and_start()
-    config = emitted.args[0]
-    assert isinstance(config, ProjectConfig)
-    assert config.model_family is None
-    assert config.model_components.t5xxl == tmp_path / "t5xxl.safetensors"
-
-    editor.clear_form()
-    assert editor._component_inputs[ComponentRole.T5XXL].text() == ""
-    editor.load_project(config.model_dump(mode="json"))
-    assert editor._component_inputs[ComponentRole.AE].text() == str(tmp_path / "ae.safetensors")
-    assert editor.selected_family() is ModelFamily.FLUX
+    summary = editor.model_summary.text()
+    assert summary.startswith("UNSUPPORTED")
+    assert "FLUX.1 is not supported" in summary
+    editor.load_project({"lora_name": "old", "model_family": "flux"})
+    assert editor.model_family.currentData() is None
 
 
 def test_real_controller_persists_theme_in_portable_settings(

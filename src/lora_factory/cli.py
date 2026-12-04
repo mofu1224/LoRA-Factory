@@ -456,9 +456,7 @@ def inspect_model_command(
     path: Annotated[
         Path,
         typer.Argument(
-            help=(
-                "Base .safetensors checkpoint (SD 1.x, SDXL, SD3, FLUX.1, Chroma, Lumina 2, Anima)."
-            )
+            help=("Base .safetensors checkpoint (SDXL incl. Illustrious-XL / NoobAI-XL, or Anima).")
         ),
     ],
     json_output: Annotated[

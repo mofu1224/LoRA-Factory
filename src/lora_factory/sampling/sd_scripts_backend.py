@@ -1,11 +1,11 @@
 """Pinned sd-scripts sampler adapter with one selected visible GPU.
 
-SD 1.x and SDXL checkpoints are sampled in batches: every request for one
-LoRA checkpoint goes through a single ``--from_file`` invocation, so the base
-model is loaded once per checkpoint instead of once per image.  Per-line
+SDXL checkpoints are sampled in batches: every request for one LoRA
+checkpoint goes through a single ``--from_file`` invocation, so the base model
+is loaded once per checkpoint instead of once per image.  Per-line
 ``--d``/``--am``/``--w``/``--h`` options keep seeds, LoRA weights, and sizes
-exactly as requested.  Flow-matching families use their minimal inference
-scripts one request at a time.
+exactly as requested.  Anima uses its minimal inference script one request at
+a time.
 """
 
 from __future__ import annotations
@@ -24,10 +24,6 @@ from lora_factory.model.families import ComponentRole, ModelFamily, family_spec
 from lora_factory.sampling.backend import SampleRequest, SampleResult
 from lora_factory.training.process_manager import ManagedProcessResult, ProcessManager
 from lora_factory.util.json import write_json_atomic
-
-_LUMINA_SYSTEM_PROMPT = (
-    "You are an assistant designed to generate high-quality images based on user prompts."
-)
 
 
 class ProcessRunner(Protocol):
@@ -115,13 +111,8 @@ class SdScriptsSampler:
 
     @property
     def _uses_gen_img(self) -> bool:
-        return self.model_family is ModelFamily.SD1 or (
-            self.model_family is ModelFamily.SDXL and self.v_parameterization
-        )
-
-    def _component(self, role: ComponentRole) -> list[str]:
-        path = self.components.get(role)
-        return [f"--{role.value}", str(path)] if path is not None else []
+        # sdxl_gen_img.py has no v-prediction switch; gen_img.py --sdxl does.
+        return self.model_family is ModelFamily.SDXL and self.v_parameterization
 
     def _unet_family_base(self, base_model: Path, output_directory: Path) -> list[str]:
         script = "gen_img.py" if self._uses_gen_img else self.spec.sampling_script
@@ -133,10 +124,8 @@ class SdScriptsSampler:
             "--outdir",
             str(output_directory),
         ]
-        if self._uses_gen_img and self.model_family is ModelFamily.SDXL:
+        if self._uses_gen_img:
             arguments.append("--sdxl")
-        if self.model_family is ModelFamily.SD1:
-            arguments.extend(("--clip_skip", "2"))
         if self.v_parameterization:
             arguments.append("--v_parameterization")
             if self.zero_terminal_snr:
@@ -151,7 +140,7 @@ class SdScriptsSampler:
         return []
 
     def build_arguments(self, request: SampleRequest, output_directory: Path) -> list[str]:
-        if self.model_family in {ModelFamily.SD1, ModelFamily.SDXL}:
+        if self.model_family is ModelFamily.SDXL:
             prompt_expression = request.prompt
             if request.negative_prompt:
                 prompt_expression = f"{prompt_expression} --n {request.negative_prompt}"
@@ -187,103 +176,10 @@ class SdScriptsSampler:
         return self._flow_arguments(request, output_directory)
 
     def _flow_arguments(self, request: SampleRequest, output_directory: Path) -> list[str]:
+        """Anima: one minimal-inference process per request."""
+
         script = str(self.sd_scripts_root / self.spec.sampling_script)
-        lora = f"{request.checkpoint_path};{request.weight}"
-        dtype = "bfloat16" if self.precision == "bf16" else "float16"
         python = str(self.python_executable)
-        if self.model_family in {ModelFamily.FLUX, ModelFamily.CHROMA}:
-            arguments = [python, script, "--ckpt_path", str(request.base_model_path)]
-            if self.model_family is ModelFamily.CHROMA:
-                arguments += ["--model_type", "chroma", "--apply_t5_attn_mask"]
-                arguments += ["--guidance", "0.0", "--cfg_scale", str(request.cfg_scale)]
-                if request.negative_prompt:
-                    arguments += ["--negative_prompt", request.negative_prompt]
-            else:
-                arguments += self._component(ComponentRole.CLIP_L)
-                arguments += ["--guidance", "3.5"]
-            arguments += self._component(ComponentRole.T5XXL) + self._component(ComponentRole.AE)
-            return [
-                *arguments,
-                "--prompt",
-                request.prompt,
-                "--output_dir",
-                str(output_directory),
-                "--seed",
-                str(request.seed),
-                "--steps",
-                str(request.steps),
-                "--width",
-                str(request.width),
-                "--height",
-                str(request.height),
-                "--dtype",
-                dtype,
-                "--lora_weights",
-                lora,
-            ]
-        if self.model_family is ModelFamily.SD3:
-            arguments = [python, script, "--ckpt_path", str(request.base_model_path)]
-            for role in (ComponentRole.CLIP_L, ComponentRole.CLIP_G, ComponentRole.T5XXL):
-                arguments += self._component(role)
-            arguments += ["--prompt", request.prompt]
-            if request.negative_prompt:
-                arguments += ["--negative_prompt", request.negative_prompt]
-            return [
-                *arguments,
-                "--cfg_scale",
-                str(request.cfg_scale),
-                "--output_dir",
-                str(output_directory),
-                "--seed",
-                str(request.seed),
-                "--steps",
-                str(request.steps),
-                "--width",
-                str(request.width),
-                "--height",
-                str(request.height),
-                "--lora_weights",
-                lora,
-                *self._precision_flag(),
-            ]
-        if self.model_family is ModelFamily.LUMINA:
-            arguments = [
-                python,
-                script,
-                "--pretrained_model_name_or_path",
-                str(request.base_model_path),
-            ]
-            if (gemma := self.components.get(ComponentRole.GEMMA2)) is not None:
-                arguments += ["--gemma2_path", str(gemma)]
-            if (ae := self.components.get(ComponentRole.AE)) is not None:
-                arguments += ["--ae_path", str(ae)]
-            arguments += ["--prompt", request.prompt]
-            if request.negative_prompt:
-                arguments += ["--negative_prompt", request.negative_prompt]
-            return [
-                *arguments,
-                "--output_dir",
-                str(output_directory),
-                "--seed",
-                str(request.seed),
-                "--steps",
-                str(request.steps),
-                "--guidance_scale",
-                str(request.cfg_scale),
-                "--image_width",
-                str(request.width),
-                "--image_height",
-                str(request.height),
-                "--dtype",
-                "bf16" if self.precision == "bf16" else "fp16",
-                "--system_prompt",
-                _LUMINA_SYSTEM_PROMPT,
-                "--discrete_flow_shift",
-                "6.0",
-                "--lora_weights",
-                lora,
-            ]
-        # Anima
         arguments = [python, script, "--dit", str(request.base_model_path)]
         if (vae := self.components.get(ComponentRole.VAE)) is not None:
             arguments += ["--vae", str(vae)]

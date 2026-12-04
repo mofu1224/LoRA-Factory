@@ -176,22 +176,23 @@ def test_sdxl_v_prediction_uses_gen_img_with_v_parameterization(tmp_path: Path) 
     assert "--zero_terminal_snr" in arguments
 
 
-def test_flux_sampler_passes_lora_and_components_to_minimal_inference(tmp_path: Path) -> None:
+def test_anima_sampler_passes_lora_and_components_to_minimal_inference(tmp_path: Path) -> None:
     components = ModelComponents(
-        clip_l=tmp_path / "clip_l.safetensors",
-        t5xxl=tmp_path / "t5xxl.safetensors",
-        ae=tmp_path / "ae.safetensors",
+        qwen3=tmp_path / "qwen_3_06b_base.safetensors",
+        vae=tmp_path / "qwen_image_vae.safetensors",
     )
     runner = RecordingSdScripts()
-    sampler = _sampler(tmp_path, runner, model_family=ModelFamily.FLUX, components=components)
+    sampler = _sampler(tmp_path, runner, model_family=ModelFamily.ANIMA, components=components)
     request = _requests(tmp_path, 1)[0]
 
     arguments = sampler.build_arguments(request, tmp_path / "out")
 
-    assert arguments[1].endswith("flux_minimal_inference.py")
-    assert arguments[arguments.index("--lora_weights") + 1] == f"{request.checkpoint_path};0.6"
-    assert arguments[arguments.index("--clip_l") + 1] == str(components.clip_l)
-    assert arguments[arguments.index("--ae") + 1] == str(components.ae)
+    assert arguments[1].endswith("anima_minimal_inference.py")
+    assert arguments[arguments.index("--dit") + 1] == str(request.base_model_path)
+    assert arguments[arguments.index("--lora_weight") + 1] == str(request.checkpoint_path)
+    assert arguments[arguments.index("--lora_multiplier") + 1] == "0.6"
+    assert arguments[arguments.index("--text_encoder") + 1] == str(components.qwen3)
+    assert arguments[arguments.index("--vae") + 1] == str(components.vae)
     assert not sampler.spec.batched_sampling
 
 

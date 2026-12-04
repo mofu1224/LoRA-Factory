@@ -155,6 +155,11 @@ QProgressBar {{
     text-align: center; color: {p.text}; min-height: 16px;
 }}
 QProgressBar::chunk {{ background: {p.primary}; }}
+QFrame#dropZone {{
+    background: {p.surface}; border: 2px dashed {p.border}; border-radius: 2px;
+}}
+QFrame#dropZone[dragActive="true"] {{ border: 2px dashed {p.strong_border}; }}
+QLabel#dropZoneTitle {{ font-size: 16px; font-weight: 700; background: transparent; }}
 QScrollArea {{ border: 0; }}
 QScrollBar:vertical {{ background: {p.background}; width: 10px; }}
 QScrollBar::handle:vertical {{ background: {p.border}; min-height: 24px; }}

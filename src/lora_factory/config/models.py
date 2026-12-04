@@ -6,6 +6,7 @@ import re
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -128,16 +129,34 @@ class ProjectDraft(FrozenModel):
         )
 
 
-class ModelComponents(FrozenModel):
-    """Companion files for families whose checkpoint omits text encoders or the VAE."""
+_RETIRED_COMPONENT_KEYS = frozenset({"clip_l", "clip_g", "t5xxl", "ae", "gemma2"})
 
-    clip_l: Path | None = None
-    clip_g: Path | None = None
-    t5xxl: Path | None = None
-    ae: Path | None = None
-    gemma2: Path | None = None
+
+class ModelComponents(FrozenModel):
+    """Companion files for Anima, whose checkpoint omits the text encoder and VAE."""
+
     qwen3: Path | None = None
     vae: Path | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def drop_retired_empty_roles(cls, value: Any) -> Any:
+        """Accept project files written when SD3/FLUX/Lumina roles still existed.
+
+        Empty retired roles are dropped; a filled one belongs to a family that is no
+        longer supported and stays a validation error.
+        """
+
+        if not isinstance(value, dict):
+            return value
+        retired = {key: item for key, item in value.items() if key in _RETIRED_COMPONENT_KEYS}
+        filled = sorted(key for key, item in retired.items() if item not in (None, ""))
+        if filled:
+            raise ValueError(
+                f"Component {filled[0]!r} belongs to a base-model family that is no longer "
+                "supported (SDXL and Anima only)"
+            )
+        return {key: item for key, item in value.items() if key not in _RETIRED_COMPONENT_KEYS}
 
     def get(self, role: ComponentRole) -> Path | None:
         value: Path | None = getattr(self, role.value)
@@ -316,6 +335,61 @@ class TrainingPlan(FrozenModel):
     max_data_loader_workers: Annotated[int, Field(ge=0, le=16)] = 0
 
 
+class AssistantProvider(StrEnum):
+    """Service that reviews captions, plans and checkpoints (all advisory)."""
+
+    CODEX_CLI = "codex_cli"
+    OPENAI = "openai"
+    ANTHROPIC = "anthropic"
+    GEMINI = "gemini"
+    OPENROUTER = "openrouter"
+    OLLAMA = "ollama"
+    LM_STUDIO = "lm_studio"
+    OPENAI_COMPATIBLE = "openai_compatible"
+    NONE = "none"
+
+
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+
+class AssistantSettings(FrozenModel):
+    """Non-secret AI provider selection; API keys never live in this model."""
+
+    provider: AssistantProvider = AssistantProvider.CODEX_CLI
+    model: Annotated[str, Field(max_length=200)] = ""
+    base_url: Annotated[str, Field(max_length=500)] = ""
+    api_key_env: Annotated[str, Field(max_length=64)] = ""
+    send_images: bool = True
+
+    @field_validator("model", "base_url", "api_key_env")
+    @classmethod
+    def strip_text(cls, value: str) -> str:
+        if any(ord(char) < 32 for char in value):
+            raise ValueError("Assistant settings cannot contain control characters")
+        return value.strip()
+
+    @field_validator("api_key_env")
+    @classmethod
+    def validate_env_name(cls, value: str) -> str:
+        if value and not _ENV_NAME.match(value):
+            raise ValueError("API key variable must be a plain environment variable name")
+        return value
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        if not value:
+            return value
+        parts = urlsplit(value)
+        if parts.scheme not in {"https", "http"} or not parts.hostname:
+            raise ValueError("Base URL must be an http(s) URL")
+        if parts.username or parts.password:
+            raise ValueError("Base URL must not embed credentials")
+        if parts.scheme == "http" and parts.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("Plain http is allowed only for a local server (localhost)")
+        return value.rstrip("/")
+
+
 class AppSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_default=True)
 
@@ -332,6 +406,51 @@ class AppSettings(BaseModel):
     codex_idle_timeout_seconds: Annotated[int, Field(ge=10, le=1200)] = 120
     codex_retry_backoff_seconds: Annotated[float, Field(ge=0, le=30)] = 1.0
     ui_theme: Literal["light", "dark"] = "light"
+    assistant: AssistantSettings = Field(default_factory=AssistantSettings)
+    quick_start_preset: Annotated[str, Field(max_length=80)] = ""
+    quick_start_gpu_uuid: Annotated[str, Field(max_length=80)] = ""
+
+
+class QuickStartRequest(FrozenModel):
+    """Everything the one-click flow needs; the rest is planned automatically."""
+
+    preset_id: Annotated[str, Field(min_length=1, max_length=80)]
+    training_preset: PresetKind = PresetKind.CHARACTER
+    input_paths: tuple[Path, ...]
+    gpu_uuid: str
+    lora_name: str = ""
+    trigger_token: str = ""
+    quality_mode: bool = False
+    backend_mode: BackendMode = BackendMode.REAL
+
+    @field_validator("input_paths")
+    @classmethod
+    def validate_inputs(cls, value: tuple[Path, ...]) -> tuple[Path, ...]:
+        if not value:
+            raise ValueError("Add at least one image file or folder")
+        return value
+
+    @field_validator("gpu_uuid")
+    @classmethod
+    def validate_gpu(cls, value: str) -> str:
+        if not GPU_UUID_PATTERN.match(value):
+            raise ValueError("Choose a compatible NVIDIA GPU")
+        return value
+
+    @field_validator("lora_name")
+    @classmethod
+    def validate_optional_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        return _validate_windows_path_component(
+            value, label="LoRA name", max_length=80, component_kind="filename"
+        )
+
+    @field_validator("trigger_token")
+    @classmethod
+    def validate_optional_trigger(cls, value: str) -> str:
+        return validate_trigger_word(value, allow_empty=True)
 
 
 class ResolvedConfig(FrozenModel):

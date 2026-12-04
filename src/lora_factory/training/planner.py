@@ -76,32 +76,26 @@ class ModelSelection:
         return family_spec(self.family)
 
 
-_INTERCHANGEABLE_FAMILIES = frozenset({ModelFamily.FLUX, ModelFamily.CHROMA})
-
-
 def select_model(project: ProjectConfig, inspection: ModelInspection | None) -> ModelSelection:
     """Combine header inspection with explicit project overrides.
 
     The tensor layout is authoritative.  A user override may only fill in an
-    undetected family or switch between FLUX.1 and Chroma, which share layout.
+    undetected family; it can never relabel an SDXL checkpoint as Anima or back.
     """
 
     detected = inspection.family if inspection is not None else None
     family = project.model_family or detected
     if family is None:
+        reason = "; ".join(inspection.warnings) if inspection is not None else ""
         raise TrainingPlanningError(
-            "The base-model family could not be detected from its tensors; choose a supported "
-            "SD 1.x, SDXL, SD3, FLUX.1, Chroma, Lumina 2 or Anima checkpoint"
+            "The base model is not a supported SDXL (Illustrious-XL, NoobAI-XL, Animagine XL) "
+            "or Anima checkpoint" + (f": {reason}" if reason else "")
         )
-    if (
-        detected is not None
-        and family is not detected
-        and {family, detected} != _INTERCHANGEABLE_FAMILIES
-    ):
+    if detected is not None and family is not detected:
         raise TrainingPlanningError(
             f"The checkpoint tensors look like {detected.value}, not {family.value}"
         )
-    if family not in {ModelFamily.SD1, ModelFamily.SDXL}:
+    if family is ModelFamily.ANIMA:
         return ModelSelection(family=family, prediction=PredictionType.FLOW)
     detected_v = inspection is not None and inspection.v_prediction
     prediction = project.prediction_type or (
@@ -127,7 +121,7 @@ def missing_components(
     )
 
 
-_VALID_RESOLUTIONS = frozenset({512, 640, 768, 896, 1024})
+_VALID_RESOLUTIONS = frozenset({768, 896, 1024})
 
 
 def _as_resolution(value: int) -> TrainingResolution:
@@ -144,29 +138,23 @@ def _auto_resolution(
     family: ModelFamily = ModelFamily.SDXL,
 ) -> TrainingResolution:
     observed_short_side = statistics.short_side_p10 or statistics.short_side_median
-    if family is ModelFamily.SD1:
-        image_cap = (
-            768 if observed_short_side >= 704 else 640 if observed_short_side >= 576 else 512
-        )
-        vram_cap = 512 if gpu.free_vram_mb < 6 * 1024 else 640 if gpu.free_vram_mb < 8192 else 768
+    if observed_short_side >= 960:
+        image_cap = 1024
+    elif observed_short_side >= 832:
+        image_cap = 896
     else:
-        if observed_short_side >= 960:
-            image_cap = 1024
-        elif observed_short_side >= 832:
-            image_cap = 896
-        else:
-            image_cap = 768
-        if family is not ModelFamily.SDXL:
-            # Transformer families trade VRAM for block swapping instead of resolution.
-            vram_cap = 768 if gpu.free_vram_mb < 8 * 1024 else 1024
-        elif gpu.free_vram_mb < 10 * 1024:
-            vram_cap = 768
-        elif gpu.free_vram_mb < 16 * 1024:
-            vram_cap = 896
-        else:
-            vram_cap = 1024
-        if family is ModelFamily.SDXL and network_dim >= 64 and vram_cap > 768:
-            vram_cap = 896
+        image_cap = 768
+    if family is ModelFamily.ANIMA:
+        # The 2B DiT trades VRAM for block swapping instead of resolution.
+        vram_cap = 768 if gpu.free_vram_mb < 8 * 1024 else 1024
+    elif gpu.free_vram_mb < 10 * 1024:
+        vram_cap = 768
+    elif gpu.free_vram_mb < 16 * 1024:
+        vram_cap = 896
+    else:
+        vram_cap = 1024
+    if family is ModelFamily.SDXL and network_dim >= 64 and vram_cap > 768:
+        vram_cap = 896
     cap = min(image_cap, vram_cap)
     eligible = [value for value in candidates if value <= cap]
     if not eligible:
@@ -181,11 +169,8 @@ def _auto_batch(
     family: ModelFamily = ModelFamily.SDXL,
 ) -> int:
     rank_cost = 1 if network_dim <= 32 else 2
-    if family is ModelFamily.SD1:
-        batch = 4 if free_vram_mb >= 12 * 1024 else 2 if free_vram_mb >= 8 * 1024 else 1
-        return max(1, batch // rank_cost)
-    if family is not ModelFamily.SDXL:
-        # Large transformers: one image per step; effective batch comes from accumulation.
+    if family is ModelFamily.ANIMA:
+        # Transformer: one image per step; the effective batch comes from accumulation.
         return 2 if free_vram_mb >= 40 * 1024 and resolution <= 768 else 1
     if resolution == 1024:
         batch = 2 if free_vram_mb >= 20 * 1024 else 1
@@ -436,8 +421,8 @@ def plan_training(
     if fp8_base:
         provenance["fp8_base"] = "live_free_vram"
     v_parameterization = selection.prediction is PredictionType.V_PREDICTION
-    if v_parameterization and family not in {ModelFamily.SD1, ModelFamily.SDXL}:
-        raise TrainingPlanningError("v-prediction applies only to SD 1.x and SDXL checkpoints")
+    if v_parameterization and not spec.supports_v_prediction:
+        raise TrainingPlanningError("v-prediction applies only to SDXL checkpoints")
     if v_parameterization:
         provenance["v_parameterization"] = "model_inspection"
     estimated_disk_mb = max(

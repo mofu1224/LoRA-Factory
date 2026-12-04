@@ -55,6 +55,18 @@ def toolchain_root_in(root: Path) -> Path:
     return root / "tools"
 
 
+def models_root_in(root: Path) -> Path:
+    """Downloaded base-model presets (several GiB each)."""
+
+    return root / "models"
+
+
+def secrets_root_in(root: Path) -> Path:
+    """Per-user DPAPI-encrypted provider API keys."""
+
+    return data_root_in(root) / "secrets"
+
+
 def cache_root_in(root: Path) -> Path:
     return root / "cache"
 

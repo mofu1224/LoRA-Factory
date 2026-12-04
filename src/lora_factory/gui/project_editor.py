@@ -77,11 +77,9 @@ class AdvancedSettingsDialog(QDialog):
         self.resolution = QComboBox()
         self.resolution.setObjectName("advancedResolution")
         self.resolution.addItem("Auto", None)
-        for value in (512, 640, 768, 896, 1024):
+        for value in (768, 896, 1024):
             self.resolution.addItem(str(value), value)
-        self.resolution.setToolTip(
-            "512 / 640 apply to SD 1.x; SDXL and transformer models use 768 to 1024."
-        )
+        self.resolution.setToolTip("SDXL and Anima train at 768, 896 or 1024 px.")
         if current.resolution is not None:
             self.resolution.setCurrentText(str(current.resolution))
         form.addRow("Resolution", self.resolution)
@@ -284,9 +282,10 @@ class ProjectEditor(QWidget):
         )
         form.addRow("Caption / Tag refinement", self.codex_refinement_mode)
         self.codex_image_upload_notice = QLabel(
-            "Runtime Codex sends metadata-free, resized copies (maximum edge 2048 px) of "
-            "every accepted image to OpenAI in batches of up to 8. Originals and project "
-            "paths are not sent."
+            "The selected AI assistant (default: Codex CLI, which sends to OpenAI) receives "
+            "metadata-free, resized copies (maximum edge 2048 px) of every accepted image in "
+            "batches of up to 8. Originals and project paths are not sent. Change the "
+            "provider in Settings."
         )
         self.codex_image_upload_notice.setObjectName("codexImageUploadNotice")
         self.codex_image_upload_notice.setWordWrap(True)
@@ -296,7 +295,7 @@ class ProjectEditor(QWidget):
         self.trigger_word_mode.setObjectName("triggerWordMode")
         self.trigger_word_mode.addItem("Enter manually", TriggerWordMode.MANUAL)
         self.trigger_word_mode.addItem(
-            "Use entered value; otherwise let Codex choose",
+            "Use entered value; otherwise let the AI assistant choose",
             TriggerWordMode.CODEX_SUGGEST,
         )
         self.trigger_word_mode.setCurrentIndex(
@@ -357,8 +356,7 @@ class ProjectEditor(QWidget):
         for family, spec in FAMILY_SPECS.items():
             self.model_family.addItem(spec.label, family)
         self.model_family.setToolTip(
-            "Auto is recommended. A manual choice must match the checkpoint tensors; only "
-            "FLUX.1 ↔ Chroma can be switched."
+            "Auto is recommended. A manual choice must match the checkpoint tensors."
         )
         self.model_family.currentIndexChanged.connect(self._update_component_rows)
         model_form.addRow("Model family", self.model_family)
@@ -553,8 +551,7 @@ class ProjectEditor(QWidget):
                 if required
                 else "Optional .safetensors"
             )
-        unet_family = family in {None, ModelFamily.SD1, ModelFamily.SDXL}
-        self._model_form.setRowVisible(self.prediction_type, unet_family)
+        self._model_form.setRowVisible(self.prediction_type, family is not ModelFamily.ANIMA)
 
     def model_components(self) -> ModelComponents:
         values = {
@@ -592,7 +589,7 @@ class ProjectEditor(QWidget):
     def _update_trigger_mode(self) -> None:
         suggested = self.trigger_word_mode.currentData() == TriggerWordMode.CODEX_SUGGEST
         self.trigger_token.setPlaceholderText(
-            "Optional: your value is kept; blank lets Codex choose"
+            "Optional: your value is kept; blank lets the AI assistant choose"
             if suggested
             else "A unique token, without commas"
         )
@@ -702,7 +699,7 @@ class ProjectEditor(QWidget):
                 model_family=self.model_family.currentData(),
                 prediction_type=(
                     self.prediction_type.currentData()
-                    if self.selected_family() in {None, ModelFamily.SD1, ModelFamily.SDXL}
+                    if self.selected_family() is not ModelFamily.ANIMA
                     else None
                 ),
                 model_components=self.model_components(),
@@ -800,8 +797,12 @@ class ProjectEditor(QWidget):
             self._advanced = AdvancedOverrides.model_validate(raw_advanced)
         raw_backend = str(read("backend_mode", self._backend_mode.value))
         self._backend_mode = BackendMode(raw_backend)
-        raw_family = read("model_family", None)
-        family_index = self.model_family.findData(ModelFamily(str(raw_family))) if raw_family else 0
+        raw_family = str(read("model_family", None) or "")
+        family_index = (
+            self.model_family.findData(ModelFamily(raw_family))
+            if raw_family in {family.value for family in ModelFamily}
+            else 0
+        )
         self.model_family.setCurrentIndex(max(family_index, 0))
         raw_prediction = read("prediction_type", None)
         prediction_index = (

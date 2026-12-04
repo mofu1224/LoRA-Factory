@@ -49,47 +49,42 @@ def _checkpoint(path: Path, keys: tuple[str, ...], metadata: dict[str, str] | No
     return path
 
 
-SD1_KEYS = (
-    "model.diffusion_model.input_blocks.0.0.weight",
-    "cond_stage_model.transformer.text_model.embeddings.token_embedding.weight",
-    "first_stage_model.encoder.conv_in.weight",
-)
 SDXL_KEYS = (
     "model.diffusion_model.input_blocks.0.0.weight",
     "conditioner.embedders.1.model.transformer.resblocks.0.attn.in_proj_weight",
-)
-SD3_KEYS = (
-    "model.diffusion_model.joint_blocks.0.x_block.attn.qkv.weight",
-    "model.diffusion_model.context_embedder.weight",
-    "text_encoders.clip_l.transformer.text_model.final_layer_norm.weight",
-    "text_encoders.clip_g.transformer.text_model.final_layer_norm.weight",
-    "text_encoders.t5xxl.transformer.encoder.final_layer_norm.weight",
-)
-FLUX_KEYS = ("double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight")
-CHROMA_KEYS = (*FLUX_KEYS, "distilled_guidance_layer.in_proj.weight")
-LUMINA_KEYS = (
-    "cap_embedder.1.weight",
-    "context_refiner.0.attention.qkv.weight",
-    "noise_refiner.0.attention.qkv.weight",
 )
 ANIMA_KEYS = (
     "net.blocks.0.self_attn.q_proj.weight",
     "net.x_embedder.proj.1.weight",
     "net.llm_adapter.out_proj.weight",
 )
+# Layouts outside the SDXL + Anima scope; only detected to explain the rejection.
+UNSUPPORTED_LAYOUTS = {
+    "Stable Diffusion 1.x": (
+        "model.diffusion_model.input_blocks.0.0.weight",
+        "cond_stage_model.transformer.text_model.embeddings.token_embedding.weight",
+    ),
+    "Stable Diffusion 2.x": (
+        "model.diffusion_model.input_blocks.0.0.weight",
+        "cond_stage_model.model.ln_final.weight",
+    ),
+    "Stable Diffusion 3 / 3.5": (
+        "model.diffusion_model.joint_blocks.0.x_block.attn.qkv.weight",
+        "model.diffusion_model.context_embedder.weight",
+    ),
+    "FLUX.1": ("double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight"),
+    "Chroma": (
+        "double_blocks.0.img_attn.qkv.weight",
+        "single_blocks.0.linear1.weight",
+        "distilled_guidance_layer.in_proj.weight",
+    ),
+    "Lumina Image 2.0": ("cap_embedder.1.weight", "context_refiner.0.attention.qkv.weight"),
+}
 
 
 @pytest.mark.parametrize(
     ("keys", "family"),
-    [
-        (SD1_KEYS, ModelFamily.SD1),
-        (SDXL_KEYS, ModelFamily.SDXL),
-        (SD3_KEYS, ModelFamily.SD3),
-        (FLUX_KEYS, ModelFamily.FLUX),
-        (CHROMA_KEYS, ModelFamily.CHROMA),
-        (LUMINA_KEYS, ModelFamily.LUMINA),
-        (ANIMA_KEYS, ModelFamily.ANIMA),
-    ],
+    [(SDXL_KEYS, ModelFamily.SDXL), (ANIMA_KEYS, ModelFamily.ANIMA)],
 )
 def test_family_is_detected_from_tensor_layout(
     tmp_path: Path, keys: tuple[str, ...], family: ModelFamily
@@ -102,20 +97,23 @@ def test_family_is_detected_from_tensor_layout(
     assert inspection.supported
     assert inspection.is_sdxl is (family is ModelFamily.SDXL)
     assert inspection.sha256 == ""
-    if family not in {ModelFamily.SD1, ModelFamily.SDXL}:
+    assert inspection.embedded_components == ()
+    if family is ModelFamily.ANIMA:
         assert inspection.resolved_prediction is PredictionType.FLOW
 
 
-def test_sd3_embedded_text_encoders_are_reported(tmp_path: Path) -> None:
-    inspection = inspect_base_model(_checkpoint(tmp_path / "sd35.safetensors", SD3_KEYS))
+@pytest.mark.parametrize(("label", "keys"), sorted(UNSUPPORTED_LAYOUTS.items()))
+def test_out_of_scope_layouts_are_rejected_with_their_name(
+    tmp_path: Path, label: str, keys: tuple[str, ...]
+) -> None:
+    inspection = inspect_base_model(
+        _checkpoint(tmp_path / "other.safetensors", keys), compute_hash=False
+    )
 
-    assert set(inspection.embedded_components) == {
-        ComponentRole.CLIP_L,
-        ComponentRole.CLIP_G,
-        ComponentRole.T5XXL,
-    }
-    # SD3 must not be mistaken for SDXL although it embeds a clip_g encoder.
-    assert not inspection.is_sdxl
+    assert inspection.family is None
+    assert not inspection.supported
+    assert inspection.compatibility is ModelCompatibility.UNSUPPORTED
+    assert any(label in warning and "Anima" in warning for warning in inspection.warnings)
 
 
 def test_noobai_v_prediction_marker_and_lineage(tmp_path: Path) -> None:
@@ -134,9 +132,9 @@ def test_noobai_v_prediction_marker_and_lineage(tmp_path: Path) -> None:
     assert inspection.compatibility is ModelCompatibility.COMPATIBLE_WITH_WARNING
 
 
-def test_v_prediction_from_metadata_and_pony_lineage(tmp_path: Path) -> None:
+def test_illustrious_lineage_and_metadata_v_prediction(tmp_path: Path) -> None:
     model = _checkpoint(
-        tmp_path / "ponyDiffusionV6XL.safetensors",
+        tmp_path / "Illustrious-XL-v2.0.safetensors",
         SDXL_KEYS,
         {"modelspec.prediction_type": "v"},
     )
@@ -144,21 +142,17 @@ def test_v_prediction_from_metadata_and_pony_lineage(tmp_path: Path) -> None:
     inspection = inspect_base_model(model, compute_hash=False)
 
     assert inspection.v_prediction
-    assert "Pony Diffusion" in inspection.lineage
+    assert inspection.possible_illustrious
+    assert "Illustrious-XL" in inspection.lineage
 
 
-def test_sd2_and_unknown_layouts_are_rejected(tmp_path: Path) -> None:
-    sd2 = _checkpoint(
-        tmp_path / "sd2.safetensors",
-        ("model.diffusion_model.input_blocks.0.0.weight", "cond_stage_model.model.ln_final.weight"),
+def test_unknown_layout_names_the_supported_scope(tmp_path: Path) -> None:
+    inspection = inspect_base_model(
+        _checkpoint(tmp_path / "unknown.safetensors", ("some.weight",)), compute_hash=False
     )
-    unknown = _checkpoint(tmp_path / "unknown.safetensors", ("some.weight",))
 
-    for path in (sd2, unknown):
-        inspection = inspect_base_model(path, compute_hash=False)
-        assert inspection.family is None
-        assert not inspection.supported
-        assert inspection.compatibility is ModelCompatibility.UNSUPPORTED
+    assert inspection.family is None
+    assert any("SDXL" in warning and "Anima" in warning for warning in inspection.warnings)
 
 
 def test_model_hash_is_memoized_until_the_file_changes(
@@ -221,63 +215,59 @@ STATISTICS = DatasetStatistics(
 )
 
 
-def test_flux_plan_caches_text_encoders_and_swaps_blocks_on_16_gb(tmp_path: Path) -> None:
+def test_anima_plan_caches_text_encoder_and_swaps_blocks_on_12_gb(tmp_path: Path) -> None:
     profile = load_preset_profile(PresetKind.CHARACTER)
 
     plan = plan_training(
         _project(tmp_path),
         STATISTICS,
-        (_gpu(15 * 1024),),
+        (_gpu(12 * 1024),),
         profile,
         available_optimizers=("AdamW8bit",),
-        model=ModelSelection(family=ModelFamily.FLUX, prediction=PredictionType.FLOW),
+        model=ModelSelection(family=ModelFamily.ANIMA, prediction=PredictionType.FLOW),
     )
 
-    assert plan.model_family is ModelFamily.FLUX
+    assert plan.model_family is ModelFamily.ANIMA
     assert plan.resolution == 1024
     assert plan.batch_size == 1
     assert not plan.train_text_encoder
     assert plan.cache_text_encoder_outputs and plan.cache_text_encoder_outputs_to_disk
     assert plan.cache_latents_to_disk
     assert not plan.shuffle_caption  # sd-scripts rejects shuffling with cached TE outputs
-    assert plan.fp8_base
+    assert not plan.fp8_base  # anima_train_network.py does not support --fp8_base
     assert plan.blocks_to_swap == 8
     assert not plan.no_half_vae
+    assert not plan.sdpa
     assert plan.unet_lr == pytest.approx(1e-4)
-    spec = family_spec(ModelFamily.FLUX)
-    assert spec.blocks_to_swap(14 * 1024) == 16
-    assert spec.blocks_to_swap(10 * 1024) == 22
-    assert spec.blocks_to_swap(32 * 1024) == 0
+    spec = family_spec(ModelFamily.ANIMA)
+    assert spec.blocks_to_swap(9 * 1024) == 16
+    assert spec.blocks_to_swap(16 * 1024) == 0
 
 
-def test_flux_plan_refuses_gpus_below_the_swap_floor(tmp_path: Path) -> None:
+def test_anima_plan_refuses_gpus_below_the_swap_floor(tmp_path: Path) -> None:
     with pytest.raises(TrainingPlanningError, match="free VRAM"):
         plan_training(
             _project(tmp_path),
             STATISTICS,
-            (_gpu(6 * 1024),),
+            (_gpu(4 * 1024),),
             load_preset_profile(PresetKind.CHARACTER),
-            model=ModelSelection(family=ModelFamily.FLUX, prediction=PredictionType.FLOW),
+            model=ModelSelection(family=ModelFamily.ANIMA, prediction=PredictionType.FLOW),
         )
 
 
-def test_sd1_plan_uses_sd1_resolutions_and_rejects_sdxl_only_sizes(tmp_path: Path) -> None:
+def test_sdxl_plan_rejects_resolutions_outside_the_scope(tmp_path: Path) -> None:
     profile = load_preset_profile(PresetKind.CHARACTER)
-    selection = ModelSelection(family=ModelFamily.SD1)
-
-    plan = plan_training(
-        _project(tmp_path), STATISTICS, (_gpu(12 * 1024),), profile, model=selection
-    )
-    assert plan.resolution == 768
+    plan = plan_training(_project(tmp_path), STATISTICS, (_gpu(16 * 1024),), profile)
+    assert plan.model_family is ModelFamily.SDXL
+    assert plan.resolution == 1024
     assert plan.train_text_encoder
 
     with pytest.raises(TrainingPlanningError, match="supports training resolutions"):
         plan_training(
-            _project(tmp_path, advanced=AdvancedOverrides(resolution=1024)),
+            _project(tmp_path, advanced=AdvancedOverrides(resolution=512)),
             STATISTICS,
-            (_gpu(12 * 1024),),
+            (_gpu(16 * 1024),),
             profile,
-            model=selection,
         )
 
 
@@ -298,41 +288,57 @@ def test_v_prediction_selection_sets_plan_flags(tmp_path: Path) -> None:
     assert plan.provenance["v_parameterization"] == "model_inspection"
 
 
-def test_select_model_honors_layout_and_allows_only_flux_chroma_switch(tmp_path: Path) -> None:
-    flux = inspect_base_model(
-        _checkpoint(tmp_path / "flux.safetensors", FLUX_KEYS), compute_hash=False
+def test_select_model_honors_layout_and_never_relabels(tmp_path: Path) -> None:
+    anima = inspect_base_model(
+        _checkpoint(tmp_path / "anima.safetensors", ANIMA_KEYS), compute_hash=False
     )
     sdxl = inspect_base_model(
         _checkpoint(tmp_path / "sdxl.safetensors", SDXL_KEYS), compute_hash=False
     )
+    flux = inspect_base_model(
+        _checkpoint(tmp_path / "flux.safetensors", UNSUPPORTED_LAYOUTS["FLUX.1"]),
+        compute_hash=False,
+    )
 
-    assert select_model(_project(tmp_path), flux).family is ModelFamily.FLUX
-    chroma = select_model(_project(tmp_path, model_family=ModelFamily.CHROMA), flux)
-    assert chroma.family is ModelFamily.CHROMA
+    assert select_model(_project(tmp_path), anima).family is ModelFamily.ANIMA
+    assert select_model(_project(tmp_path), anima).prediction is PredictionType.FLOW
     with pytest.raises(TrainingPlanningError, match="look like sdxl"):
-        select_model(_project(tmp_path, model_family=ModelFamily.LUMINA), sdxl)
+        select_model(_project(tmp_path, model_family=ModelFamily.ANIMA), sdxl)
+    with pytest.raises(TrainingPlanningError, match="look like anima"):
+        select_model(_project(tmp_path, model_family=ModelFamily.SDXL), anima)
     forced = select_model(_project(tmp_path, prediction_type=PredictionType.V_PREDICTION), sdxl)
     assert forced.prediction is PredictionType.V_PREDICTION and forced.zero_terminal_snr
-    with pytest.raises(TrainingPlanningError, match="could not be detected"):
+    with pytest.raises(TrainingPlanningError, match=r"FLUX\.1 is not supported"):
+        select_model(_project(tmp_path), flux)
+    with pytest.raises(TrainingPlanningError, match="not a supported SDXL"):
         select_model(_project(tmp_path), None)
 
 
-def test_missing_components_respects_embedded_and_provided_files(tmp_path: Path) -> None:
-    lumina = inspect_base_model(
-        _checkpoint(tmp_path / "neta-lumina.safetensors", LUMINA_KEYS), compute_hash=False
+def test_missing_components_requires_anima_encoder_and_vae(tmp_path: Path) -> None:
+    anima = inspect_base_model(
+        _checkpoint(tmp_path / "anima-base.safetensors", ANIMA_KEYS), compute_hash=False
     )
-    selection = select_model(_project(tmp_path), lumina)
-    assert missing_components(_project(tmp_path), selection, lumina) == (
-        ComponentRole.GEMMA2,
-        ComponentRole.AE,
+    selection = select_model(_project(tmp_path), anima)
+    assert missing_components(_project(tmp_path), selection, anima) == (
+        ComponentRole.QWEN3,
+        ComponentRole.VAE,
     )
-    gemma = tmp_path / "gemma2.safetensors"
-    gemma.write_bytes(b"x")
-    project = _project(tmp_path, model_components=ModelComponents(gemma2=gemma))
-    assert missing_components(project, selection, lumina) == (ComponentRole.AE,)
+    qwen3 = tmp_path / "qwen_3_06b_base.safetensors"
+    qwen3.write_bytes(b"x")
+    project = _project(tmp_path, model_components=ModelComponents(qwen3=qwen3))
+    assert missing_components(project, selection, anima) == (ComponentRole.VAE,)
 
-    sd3 = inspect_base_model(_checkpoint(tmp_path / "sd3.safetensors", SD3_KEYS))
-    assert missing_components(_project(tmp_path), select_model(_project(tmp_path), sd3), sd3) == ()
+    sdxl = inspect_base_model(_checkpoint(tmp_path / "sdxl.safetensors", SDXL_KEYS))
+    sdxl_selection = select_model(_project(tmp_path), sdxl)
+    assert missing_components(_project(tmp_path), sdxl_selection, sdxl) == ()
+
+
+def test_project_files_with_empty_retired_component_roles_still_load(tmp_path: Path) -> None:
+    legacy = {"clip_l": None, "t5xxl": None, "ae": None, "gemma2": None, "qwen3": None}
+
+    assert ModelComponents.model_validate(legacy) == ModelComponents()
+    with pytest.raises(ValueError, match="no longer supported"):
+        ModelComponents.model_validate({"t5xxl": str(tmp_path / "t5.safetensors")})
 
 
 def _plan(**updates: object) -> TrainingPlan:
@@ -387,50 +393,49 @@ def _command_inputs(tmp_path: Path, script: str) -> dict[str, object]:
     }
 
 
-def test_flux_command_uses_flux_entrypoint_components_and_memory_flags(tmp_path: Path) -> None:
-    components = {}
-    for role in (ComponentRole.CLIP_L, ComponentRole.T5XXL, ComponentRole.AE):
-        path = tmp_path / f"{role.value}.safetensors"
+def test_anima_command_caches_text_encoder_and_swaps_blocks(tmp_path: Path) -> None:
+    qwen3 = tmp_path / "qwen_3_06b_base.safetensors"
+    vae = tmp_path / "qwen_image_vae.safetensors"
+    for path in (qwen3, vae):
         path.write_text("x", encoding="utf-8")
-        components[role.value] = path
     plan = _plan(
-        model_family=ModelFamily.FLUX,
+        model_family=ModelFamily.ANIMA,
         train_text_encoder=False,
+        sdpa=False,
         cache_text_encoder_outputs=True,
         cache_text_encoder_outputs_to_disk=True,
         cache_latents_to_disk=True,
         blocks_to_swap=16,
-        fp8_base=True,
         max_data_loader_workers=2,
         shuffle_caption=False,
     )
 
     command = build_sd_scripts_command(
-        **_command_inputs(tmp_path, "flux_train_network.py"),  # type: ignore[arg-type]
+        **_command_inputs(tmp_path, "anima_train_network.py"),  # type: ignore[arg-type]
         plan=plan,
-        components=ModelComponents.model_validate(components),
+        components=ModelComponents(qwen3=qwen3, vae=vae),
     )
     argv = command.argv
 
-    assert argv[6].endswith("flux_train_network.py")
-    assert "--network_module=networks.lora_flux" in argv
+    assert argv[6].endswith("anima_train_network.py")
+    assert f"--qwen3={qwen3}" in argv
+    assert f"--vae={vae}" in argv
+    assert "--network_module=networks.lora_anima" in argv
     assert "--network_train_unet_only" in argv
     assert not any(item.startswith("--text_encoder_lr") for item in argv)
-    assert f"--clip_l={components['clip_l']}" in argv
-    assert f"--t5xxl={components['t5xxl']}" in argv
-    assert f"--ae={components['ae']}" in argv
     for flag in (
-        "--timestep_sampling=flux_shift",
-        "--model_prediction_type=raw",
-        "--guidance_scale=1.0",
-        "--fp8_base",
+        "--timestep_sampling=sigmoid",
+        "--discrete_flow_shift=1.0",
+        "--qwen_image_vae_2d",
+        "--vae_disable_cache",
         "--blocks_to_swap=16",
         "--cache_latents_to_disk",
         "--cache_text_encoder_outputs_to_disk",
         "--persistent_data_loader_workers",
     ):
         assert flag in argv
-    assert "--no_half_vae" not in argv
+    for absent in ("--sdpa", "--fp8_base", "--no_half_vae", "--v_parameterization"):
+        assert absent not in argv
 
 
 def test_sdxl_v_prediction_command_and_component_rejection(tmp_path: Path) -> None:
@@ -444,36 +449,25 @@ def test_sdxl_v_prediction_command_and_component_rejection(tmp_path: Path) -> No
     assert "--network_module=networks.lora" in command.argv
     assert any(item.startswith("--text_encoder_lr=") for item in command.argv)
 
-    stray = tmp_path / "t5.safetensors"
+    stray = tmp_path / "qwen3.safetensors"
     stray.write_text("x", encoding="utf-8")
     with pytest.raises(ValueError, match="does not use component"):
         build_sd_scripts_command(
             **inputs,  # type: ignore[arg-type]
             plan=_plan(),
-            components=ModelComponents(t5xxl=stray),
+            components=ModelComponents(qwen3=stray),
         )
 
 
-def test_anima_command_uses_memory_saving_vae_options(tmp_path: Path) -> None:
-    qwen3 = tmp_path / "qwen3.safetensors"
-    vae = tmp_path / "qwen_image_vae.safetensors"
-    for path in (qwen3, vae):
-        path.write_text("x", encoding="utf-8")
-    command = build_sd_scripts_command(
-        **_command_inputs(tmp_path, "anima_train_network.py"),  # type: ignore[arg-type]
-        plan=_plan(model_family=ModelFamily.ANIMA, train_text_encoder=False, sdpa=False),
-        components=ModelComponents(qwen3=qwen3, vae=vae),
-    )
-
-    assert f"--qwen3={qwen3}" in command.argv
-    assert f"--vae={vae}" in command.argv
-    assert "--network_module=networks.lora_anima" in command.argv
-    assert "--qwen_image_vae_2d" in command.argv
-    assert "--vae_disable_cache" in command.argv
-    assert "--sdpa" not in command.argv
+def test_anima_rejects_v_prediction_in_the_command(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="v-parameterization is not valid for Anima"):
+        build_sd_scripts_command(
+            **_command_inputs(tmp_path, "anima_train_network.py"),  # type: ignore[arg-type]
+            plan=_plan(model_family=ModelFamily.ANIMA, v_parameterization=True),
+        )
 
 
-def test_vram_estimate_drops_with_block_swap_and_fp8_and_sdxl_is_unchanged() -> None:
+def test_vram_estimate_drops_with_block_swap_and_sdxl_is_unchanged() -> None:
     assert (
         estimate_training_vram_mb(resolution=1024, batch_size=1, network_dim=32, precision="bf16")
         == 10240
@@ -483,22 +477,22 @@ def test_vram_estimate_drops_with_block_swap_and_fp8_and_sdxl_is_unchanged() -> 
         batch_size=1,
         network_dim=16,
         precision="bf16",
-        model_family=ModelFamily.FLUX,
+        model_family=ModelFamily.ANIMA,
     )
     reduced = estimate_training_vram_mb(
         resolution=1024,
         batch_size=1,
         network_dim=16,
         precision="bf16",
-        model_family=ModelFamily.FLUX,
+        model_family=ModelFamily.ANIMA,
         blocks_to_swap=16,
-        fp8_base=True,
     )
     assert reduced < full
     assert reduced <= 12 * 1024
 
 
 def test_every_family_spec_is_internally_consistent() -> None:
+    assert set(FAMILY_SPECS) == {ModelFamily.SDXL, ModelFamily.ANIMA}
     for family, spec in FAMILY_SPECS.items():
         assert spec.family is family
         assert spec.training_script.endswith("_network.py")

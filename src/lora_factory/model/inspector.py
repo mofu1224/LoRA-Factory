@@ -1,4 +1,8 @@
-"""Bounded safetensors header inspection for every supported base-model family."""
+"""Bounded safetensors header inspection for SDXL and Anima base models.
+
+Other diffusion layouts are still recognised so the user gets a precise
+"not supported" reason instead of a generic parsing failure.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +15,12 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from lora_factory.model.compatibility import ModelCompatibility
-from lora_factory.model.families import ComponentRole, ModelFamily, PredictionType
+from lora_factory.model.families import (
+    SUPPORTED_SCOPE_TEXT,
+    ComponentRole,
+    ModelFamily,
+    PredictionType,
+)
 from lora_factory.model.hashes import cached_sha256_file
 
 _MAX_HEADER_BYTES = 128 * 1024 * 1024
@@ -25,9 +34,6 @@ _LINEAGE_HINTS: tuple[tuple[str, str], ...] = (
     ("illustrious", "Illustrious-XL"),
     ("pony", "Pony Diffusion"),
     ("animagine", "Animagine XL"),
-    ("netayume", "NetaYume Lumina"),
-    ("neta", "Neta Lumina"),
-    ("chroma", "Chroma"),
     ("anima", "Anima"),
 )
 _V_PREDICTION_VALUES = {"v", "v_prediction", "v-prediction", "vpred", "v_pred", "v-pred"}
@@ -67,7 +73,7 @@ class ModelInspection(BaseModel):
 
     @property
     def resolved_prediction(self) -> PredictionType:
-        if self.family not in {None, ModelFamily.SD1, ModelFamily.SDXL}:
+        if self.family is ModelFamily.ANIMA:
             return PredictionType.FLOW
         return PredictionType.V_PREDICTION if self.v_prediction else PredictionType.EPSILON
 
@@ -162,18 +168,20 @@ def _detect_family(lowered: tuple[str, ...]) -> tuple[ModelFamily | None, list[s
     evidence: list[str] = []
     warnings: list[str] = []
     stripped = tuple(_strip_prefix(key) for key in lowered)
+
+    def unsupported(label: str) -> tuple[None, list[str], list[str]]:
+        evidence.append(f"{label} tensor layout found")
+        warnings.append(f"{label} is not supported; LoRA Factory trains {SUPPORTED_SCOPE_TEXT}")
+        return None, evidence, warnings
+
     if _has(stripped, "joint_blocks.") and _has(stripped, "context_embedder."):
-        evidence.append("MMDiT joint_blocks and context_embedder found (SD3 / SD3.5)")
-        return ModelFamily.SD3, evidence, warnings
+        return unsupported("Stable Diffusion 3 / 3.5")
     if _has(stripped, "double_blocks.") and _has(stripped, "single_blocks."):
         if _has(stripped, "distilled_guidance_layer."):
-            evidence.append("FLUX blocks with distilled_guidance_layer found (Chroma)")
-            return ModelFamily.CHROMA, evidence, warnings
-        evidence.append("FLUX double_blocks and single_blocks found")
-        return ModelFamily.FLUX, evidence, warnings
+            return unsupported("Chroma")
+        return unsupported("FLUX.1")
     if _has(stripped, "cap_embedder.") and _has(stripped, "context_refiner."):
-        evidence.append("NextDiT cap_embedder and context_refiner found (Lumina Image 2.0)")
-        return ModelFamily.LUMINA, evidence, warnings
+        return unsupported("Lumina Image 2.0")
     if _has(stripped, "llm_adapter.") or (
         _has(stripped, "adaln_modulation_self_attn") and _has(stripped, "x_embedder.")
     ):
@@ -190,28 +198,23 @@ def _detect_family(lowered: tuple[str, ...]) -> tuple[ModelFamily | None, list[s
         evidence.append("SDXL second text encoder tensor namespace found")
         return ModelFamily.SDXL, evidence, warnings
     if has_unet and _has(lowered, "cond_stage_model.transformer.", "text_encoder."):
-        evidence.append("SD 1.x CLIP-L text encoder namespace found")
-        return ModelFamily.SD1, evidence, warnings
+        return unsupported("Stable Diffusion 1.x")
     if has_unet and _has(lowered, "cond_stage_model.model."):
-        warnings.append("SD 2.x (OpenCLIP) checkpoints are not an illustration target")
-        return None, evidence, warnings
-    warnings.append("Required SDXL UNet and dual text-encoder markers were not both found")
+        return unsupported("Stable Diffusion 2.x")
+    warnings.append(
+        "Neither the SDXL UNet with dual text encoders nor the Anima DiT layout was found; "
+        f"LoRA Factory trains {SUPPORTED_SCOPE_TEXT}"
+    )
     return None, evidence, warnings
 
 
 def _embedded_components(
     family: ModelFamily | None, lowered: tuple[str, ...]
 ) -> tuple[ComponentRole, ...]:
-    found: list[ComponentRole] = []
-    if family is ModelFamily.SD3:
-        for role, marker in (
-            (ComponentRole.CLIP_L, "text_encoders.clip_l."),
-            (ComponentRole.CLIP_G, "text_encoders.clip_g."),
-            (ComponentRole.T5XXL, "text_encoders.t5xxl."),
-        ):
-            if _has(lowered, marker):
-                found.append(role)
-    return tuple(found)
+    """Anima checkpoints never embed the Qwen3 encoder or the Qwen-Image VAE."""
+
+    del family, lowered
+    return ()
 
 
 def inspect_base_model(path: Path, *, compute_hash: bool = True) -> ModelInspection:
@@ -241,7 +244,7 @@ def inspect_base_model(path: Path, *, compute_hash: bool = True) -> ModelInspect
     prediction = _prediction_type(metadata)
     v_prediction = False
     zero_terminal_snr = False
-    if family in {ModelFamily.SD1, ModelFamily.SDXL}:
+    if family is ModelFamily.SDXL:
         stem = path.stem.lower()
         if "v_pred" in lowered_keys:
             v_prediction = True

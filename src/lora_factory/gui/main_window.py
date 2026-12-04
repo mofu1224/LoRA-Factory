@@ -20,12 +20,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from lora_factory.config.models import ProjectConfig
+from lora_factory.config.models import ProjectConfig, QuickStartRequest
 from lora_factory.gui.completion_view import CompletionView
 from lora_factory.gui.contracts import ApplicationController, PipelineUpdate, as_mapping
 from lora_factory.gui.dataset_review import DatasetReviewView
 from lora_factory.gui.progress_view import ProgressView
 from lora_factory.gui.project_editor import ProjectEditor
+from lora_factory.gui.quick_start_view import QuickStartView
 from lora_factory.gui.settings_view import SettingsView
 from lora_factory.gui.setup_view import SetupView
 from lora_factory.gui.theme import ThemeName, ThemeToggleButton, apply_theme, normalize_theme
@@ -63,6 +64,7 @@ class MainWindow(QMainWindow):
         self._worker: PipelineWorker | None = None
         self._action_thread: QThread | None = None
         self._action_worker: ApplicationActionWorker | None = None
+        self._action_callbacks: tuple[Callable[[object], None], Callable[[str], None]] | None = None
         self._startup_thread: QThread | None = None
         self._startup_worker: ApplicationActionWorker | None = None
         self._active_config: ProjectConfig | None = None
@@ -86,16 +88,18 @@ class MainWindow(QMainWindow):
         brand = QLabel("LoRA Factory")
         brand.setObjectName("brand")
         top_layout.addWidget(brand)
-        self.setup_button = self._nav_button("1  Setup", "navSetup")
-        self.project_button = self._nav_button("2  Project", "navProject")
-        self.dataset_button = self._nav_button("3  Dataset", "navDataset")
-        self.progress_button = self._nav_button("4  Training", "navProgress")
-        self.completion_button = self._nav_button("5  Result", "navCompletion")
+        self.setup_button = self._nav_button("Setup", "navSetup")
+        self.quick_start_button = self._nav_button("Quick start", "navQuickStart")
+        self.project_button = self._nav_button("Project", "navProject")
+        self.dataset_button = self._nav_button("Dataset", "navDataset")
+        self.progress_button = self._nav_button("Training", "navProgress")
+        self.completion_button = self._nav_button("Result", "navCompletion")
         self.settings_button = self._nav_button("Settings", "navSettings")
         self._page_buttons = QButtonGroup(self)
         self._page_buttons.setExclusive(True)
         for button in (
             self.setup_button,
+            self.quick_start_button,
             self.project_button,
             self.dataset_button,
             self.progress_button,
@@ -160,6 +164,7 @@ class MainWindow(QMainWindow):
         self.pages = QStackedWidget()
         self.pages.setObjectName("mainPages")
         self.setup_view = SetupView()
+        self.quick_start_view = QuickStartView()
         self.project_editor = ProjectEditor()
         self.dataset_review = DatasetReviewView()
         self.progress_view = ProgressView()
@@ -167,6 +172,7 @@ class MainWindow(QMainWindow):
         self.settings_view = SettingsView()
         self._page_for_button = {
             self.setup_button: self.setup_view,
+            self.quick_start_button: self.quick_start_view,
             self.project_button: self.project_editor,
             self.dataset_button: self.dataset_review,
             self.progress_button: self.progress_view,
@@ -187,8 +193,12 @@ class MainWindow(QMainWindow):
         self.apply_theme(self._theme)
         self.theme_toggle.theme_requested.connect(self._theme_requested)
 
+        self.quick_start_available = callable(getattr(controller, "model_presets", None))
+        self.quick_start_button.setVisible(self.quick_start_available)
         self._connect_actions()
         self._load_destinations()
+        self._load_presets()
+        self._load_assistant()
         self.refresh_recent_projects()
         if background_startup:
             self._start_background_startup()
@@ -260,7 +270,7 @@ class MainWindow(QMainWindow):
         worker.failed.connect(self._startup_failed)
         worker.finished.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(lambda current=thread: self._startup_thread_finished(current))
+        thread.finished.connect(self._thread_finished)
         thread.finished.connect(thread.deleteLater)
         self._startup_thread = thread
         self._startup_worker = worker
@@ -281,7 +291,7 @@ class MainWindow(QMainWindow):
     def _startup_succeeded(self, raw: object) -> None:
         data = raw if isinstance(raw, Mapping) else {}
         gpus = data.get("gpus", ())
-        self.project_editor.set_gpus(gpus if isinstance(gpus, Sequence) else ())
+        self._set_gpus(gpus if isinstance(gpus, Sequence) else ())
         if "gpus_error" in data:
             self.project_editor.validation_message.setText(
                 f"GPU discovery failed: {data['gpus_error']}"
@@ -324,13 +334,24 @@ class MainWindow(QMainWindow):
             lambda: self.pages.setCurrentWidget(self.completion_view)
         )
         self.setup_button.clicked.connect(lambda: self.pages.setCurrentWidget(self.setup_view))
+        self.quick_start_button.clicked.connect(
+            lambda: self.pages.setCurrentWidget(self.quick_start_view)
+        )
+        self.quick_start_view.start_requested.connect(self.start_quick)
+        self.quick_start_view.advanced_requested.connect(self._new_project)
+        self.settings_view.assistant.save_requested.connect(self._save_assistant)
+        self.settings_view.assistant.key_save_requested.connect(self._save_assistant_key)
+        self.settings_view.assistant.key_delete_requested.connect(self._delete_assistant_key)
+        self.settings_view.assistant.test_requested.connect(self._test_assistant)
         self.settings_button.clicked.connect(
             lambda: self.pages.setCurrentWidget(self.settings_view)
         )
         self.setup_view.refresh_requested.connect(self.refresh_setup)
         self.setup_view.repair_requested.connect(self._repair_setup)
         self.setup_view.continue_requested.connect(
-            lambda: self.pages.setCurrentWidget(self.project_editor)
+            lambda: self.pages.setCurrentWidget(
+                self.quick_start_view if self.quick_start_available else self.project_editor
+            )
         )
         self.project_editor.start_requested.connect(self.start_pipeline)
         self.project_editor.resume_requested.connect(self.resume_pipeline)
@@ -374,7 +395,8 @@ class MainWindow(QMainWindow):
                 )
             )
         if initial:
-            target = self.project_editor if self.setup_view.ready else self.setup_view
+            landing = self.quick_start_view if self.quick_start_available else self.project_editor
+            target = landing if self.setup_view.ready else self.setup_view
             auto_resumed = False
             if self.setup_view.ready:
                 recent = next(
@@ -395,6 +417,8 @@ class MainWindow(QMainWindow):
                     None,
                 )
                 if recent is not None:
+                    # A resumable project takes precedence over the Quick Start landing.
+                    target = self.project_editor
                     self.project_editor.load_project(recent)
                     if str(recent.get("status", "")).casefold() == "awaiting_review":
                         project_id = str(recent.get("project_id", ""))
@@ -412,6 +436,120 @@ class MainWindow(QMainWindow):
         if isinstance(destinations, Sequence) and not isinstance(destinations, (str, bytes)):
             self.settings_view.set_destinations(destinations)
 
+    # Quick Start -----------------------------------------------------------------------
+
+    def _load_presets(self) -> None:
+        method = getattr(self.controller, "model_presets", None)
+        if not callable(method):
+            return
+        try:
+            self.quick_start_view.set_presets(tuple(method()))
+        except Exception as error:
+            self.quick_start_view.message.setText(
+                f"Could not load base-model presets: {type(error).__name__}: {error}"
+            )
+
+    def start_quick(self, request: QuickStartRequest) -> None:
+        if self._thread is not None:
+            self.quick_start_view.message.setText(
+                "A pipeline is already running. Cancel it or wait for completion."
+            )
+            return
+        project_hint = request.lora_name or "Quick start"
+        self.quick_start_view.set_busy(True)
+        self.project_editor.set_busy(True)
+        self._active_config = None
+        self.dataset_review.set_run_locked(True)
+        # The project id is only known once the controller has named the project; the
+        # "quick_start_project" event fills it in so Resume targets the right project.
+        self.progress_view.begin("")
+        self.progress_view.status.setText("Preparing the base model…")
+        self.pages.setCurrentWidget(self.progress_view)
+        self.pipeline_started.emit(project_hint)
+        self._launch_worker(
+            PipelineWorker(self.controller, "quick_start", quick_start=request), project_hint
+        )
+
+    # AI assistant ----------------------------------------------------------------------
+
+    def _load_assistant(self) -> None:
+        providers = getattr(self.controller, "assistant_providers", None)
+        state = getattr(self.controller, "assistant_state", None)
+        panel = self.settings_view.assistant
+        if not callable(providers) or not callable(state):
+            panel.setVisible(False)
+            return
+        try:
+            panel.set_providers(tuple(providers()))
+            current = dict(state())
+        except Exception as error:
+            panel.show_message(f"Could not load AI settings: {error}", error=True)
+            return
+        panel.set_state(current)
+        self._apply_assistant_label(current)
+
+    def _apply_assistant_label(self, state: Mapping[str, Any]) -> None:
+        label = str(state.get("label", "the AI assistant"))
+        if str(state.get("provider", "")) == "none":
+            notice = "The AI assistant is turned off; local rules refine tags and pick the trigger."
+        elif state.get("remote", True):
+            notice = (
+                f"{label} receives metadata-free, resized copies (maximum edge 2048 px) of "
+                "every accepted image in batches of up to 8. Originals and project paths are "
+                "not sent."
+            )
+        else:
+            notice = f"{label} runs on this PC; image copies do not leave the machine."
+        self.project_editor.codex_image_upload_notice.setText(notice)
+
+    def _assistant_action(self, action: Callable[[], object], success: str) -> None:
+        panel = self.settings_view.assistant
+        panel.set_busy(True)
+
+        def done(result: object) -> None:
+            panel.set_busy(False)
+            data = as_mapping(result) if result is not None else {}
+            if "provider" in data and "detail" in data:
+                self._load_assistant()
+            if "ok" in data:
+                ok = bool(data["ok"])
+                panel.show_message(
+                    f"{data.get('label', 'Provider')} answered in "
+                    f"{data.get('duration_seconds', '?')} s."
+                    if ok
+                    else f"Connection test failed: {data.get('warning', 'no valid answer')}",
+                    error=not ok,
+                )
+            else:
+                panel.show_message(success)
+
+        def failed(message: str) -> None:
+            panel.set_busy(False)
+            panel.show_message(message, error=True)
+
+        self._launch_action(action, done, failed)
+
+    def _save_assistant(self, values: Mapping[str, Any]) -> None:
+        method = getattr(self.controller, "save_assistant_settings", None)
+        if callable(method):
+            self._assistant_action(lambda: method(dict(values)), "AI settings saved.")
+
+    def _save_assistant_key(self, provider: str, secret: str) -> None:
+        method = getattr(self.controller, "save_assistant_key", None)
+        if callable(method):
+            self._assistant_action(lambda: method(provider, secret), "API key saved.")
+
+    def _delete_assistant_key(self, provider: str) -> None:
+        method = getattr(self.controller, "delete_assistant_key", None)
+        if callable(method):
+            self._assistant_action(lambda: method(provider), "Saved API key removed.")
+
+    def _test_assistant(self) -> None:
+        method = getattr(self.controller, "test_assistant", None)
+        if callable(method):
+            self.settings_view.assistant.show_message("Testing the connection…")
+            self._assistant_action(method, "Connection test finished.")
+
     def _new_project(self) -> None:
         if self._thread is not None:
             self.statusBar().showMessage(
@@ -421,11 +559,18 @@ class MainWindow(QMainWindow):
         self.project_editor.clear_form()
         self.pages.setCurrentWidget(self.project_editor)
 
+    def _set_gpus(self, values: Sequence[object]) -> None:
+        self.project_editor.set_gpus(values)
+        preferred = str(
+            getattr(getattr(self.controller, "settings", None), "quick_start_gpu_uuid", "") or ""
+        )
+        self.quick_start_view.set_gpus(values, preferred)
+
     def refresh_gpus(self) -> None:
         try:
-            self.project_editor.set_gpus(self.controller.discover_gpus())
+            self._set_gpus(tuple(self.controller.discover_gpus()))
         except Exception as error:
-            self.project_editor.set_gpus(())
+            self._set_gpus(())
             self.project_editor.validation_message.setText(
                 f"GPU discovery failed: {type(error).__name__}: {error}"
             )
@@ -584,7 +729,7 @@ class MainWindow(QMainWindow):
         worker.failed.connect(self._on_pipeline_failed)
         worker.finished.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(lambda current=thread: self._worker_thread_finished(current))
+        thread.finished.connect(self._thread_finished)
         thread.finished.connect(thread.deleteLater)
         self._thread = thread
         self._worker = worker
@@ -604,15 +749,45 @@ class MainWindow(QMainWindow):
         worker = ApplicationActionWorker(action)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.completed.connect(on_success)
-        worker.failed.connect(on_failure)
+        # Connect bound slots of this window (not lambdas): Qt then queues the
+        # result to the GUI thread.  A plain callable would run on the worker
+        # thread and touch widgets there, which crashes Qt intermittently.
+        self._action_callbacks = (on_success, on_failure)
+        worker.completed.connect(self._action_completed)
+        worker.failed.connect(self._action_failed)
         worker.finished.connect(thread.quit)
         worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(lambda current=thread: self._action_thread_finished(current))
+        thread.finished.connect(self._thread_finished)
         thread.finished.connect(thread.deleteLater)
         self._action_thread = thread
         self._action_worker = worker
         thread.start()
+
+    @Slot()
+    def _thread_finished(self) -> None:
+        """Bound slot, so Qt runs it on the GUI thread (QThread.finished fires off it)."""
+
+        thread = self.sender()
+        if not isinstance(thread, QThread):
+            return
+        if thread is self._thread:
+            self._worker_thread_finished(thread)
+        elif thread is self._action_thread:
+            self._action_thread_finished(thread)
+        elif thread is self._startup_thread:
+            self._startup_thread_finished(thread)
+
+    @Slot(object)
+    def _action_completed(self, result: object) -> None:
+        callbacks = self._action_callbacks
+        if callbacks is not None:
+            callbacks[0](result)
+
+    @Slot(str)
+    def _action_failed(self, message: str) -> None:
+        callbacks = self._action_callbacks
+        if callbacks is not None:
+            callbacks[1](message)
 
     def _promotion_succeeded(self, result: object) -> None:
         self.completion_view.promotion_succeeded(as_mapping(result))
@@ -640,6 +815,11 @@ class MainWindow(QMainWindow):
 
     def _on_pipeline_event(self, raw: object) -> None:
         event = PipelineUpdate.from_value(raw)
+        if event.event_type == "quick_start_project":
+            project_id = str(event.details.get("project_id", ""))
+            if project_id:
+                self.progress_view.project_id = project_id
+                self.dataset_review.project_id = project_id
         self.progress_view.apply_event(self._progress_event_for_view(event))
         dataset_items = event.details.get("dataset_items", event.details.get("items"))
         if isinstance(dataset_items, Sequence) and not isinstance(dataset_items, (str, bytes)):
@@ -709,13 +889,16 @@ class MainWindow(QMainWindow):
             self._thread = None
             self._worker = None
             self.project_editor.set_busy(False)
+            self.quick_start_view.set_busy(False)
             self.dataset_review.set_run_locked(False)
             self.refresh_recent_projects()
+            self._load_presets()
 
     def _action_thread_finished(self, thread: QThread) -> None:
         if self._action_thread is thread:
             self._action_thread = None
             self._action_worker = None
+            self._action_callbacks = None
             self.setup_view.set_repair_busy(False)
             self.completion_view.set_action_busy(False)
             self.project_editor.set_project_creation_busy(False)
