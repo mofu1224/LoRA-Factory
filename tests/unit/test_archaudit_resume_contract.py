@@ -71,7 +71,9 @@ def test_replacing_a_companion_model_blocks_resuming_the_old_state(tmp_path: Pat
     state.parent.mkdir()
     state.write_text("{}", encoding="utf-8")
 
-    vae.write_bytes(b"vae-2")  # same path, different companion model
+    # Same path, different companion model (another size, so the in-process hash
+    # cache key changes even where the filesystem clock is coarse).
+    vae.write_bytes(b"vae-2-replaced")
     second = prepare_training_attempt(run_directory=run, request_fingerprint=fingerprint())
 
     assert second.resume_state is None

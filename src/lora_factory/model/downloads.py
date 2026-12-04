@@ -4,9 +4,13 @@ Files land in ``<app>/models/<owner>--<repo>/<revision>/<path>`` so the store
 stays inside the portable application folder.  A download is written to a
 ``.part`` file, resumed with an HTTP ``Range`` request after an interruption,
 and only renamed into place after its size and SHA-256 match the catalog.
-A ``<file>.verified.json`` record (hash, size, modification time) is written
-next to it; a file whose record is missing or no longer matches is hashed again
-before use, so a replaced or corrupted file of the same size is never trained on.
+Every :meth:`ModelStore.ensure` (the start of a Quick Start) hashes the cached
+files again in full, so a replaced or silently corrupted file of the same size
+is deleted and fetched again instead of being trained on.  Modification times
+cannot prove this (coarse clocks, timestamp-preserving copies, bit rot), so the
+``<file>.verified.json`` record only drives the "downloaded" status shown in the
+GUI.  The fresh digest is shared with the preflight through the hash cache, so
+each file is read once per run.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from typing import Any, Protocol
 from lora_factory.config.models import ModelComponents
 from lora_factory.core.cancellation import CancellationToken
 from lora_factory.model.catalog import BaseModelPreset, RemoteFile
+from lora_factory.model.hashes import remember_sha256
 
 _CHUNK_BYTES = 4 * 1024 * 1024
 _DISK_MARGIN_BYTES = 512 * 1024 * 1024
@@ -112,7 +117,10 @@ class ModelStore:
         return self.root / _safe_relative(file)
 
     def is_present(self, file: RemoteFile) -> bool:
-        """True only for a file whose verification record still matches it."""
+        """Cheap status for the GUI: a file whose verification record still matches.
+
+        Not a guarantee; :meth:`ensure` re-hashes before the file is used.
+        """
 
         path = self.path_for(file)
         try:
@@ -133,24 +141,27 @@ class ModelStore:
         return target.with_name(target.name + ".verified.json")
 
     def _write_record(self, file: RemoteFile) -> None:
-        stat = self.path_for(file).stat()
+        path = self.path_for(file)
+        stat = path.stat()
         record = {"sha256": file.sha256, "size": file.size, "mtime_ns": stat.st_mtime_ns}
         self._record_path(file).write_text(json.dumps(record), encoding="utf-8")
+        remember_sha256(path, file.sha256)  # the preflight reuses this verified digest
 
-    def _reverify(self, file: RemoteFile, cancellation: CancellationToken) -> bool:
-        """Hash a same-size file that has no valid record; keep it only if it matches."""
+    def _verify(self, file: RemoteFile, cancellation: CancellationToken) -> bool:
+        """Hash a cached file in full; keep it only if it matches the pinned SHA-256."""
 
         path = self.path_for(file)
-        if not path.is_file() or path.stat().st_size != file.size:
+        if not path.is_file():
             return False
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(self._chunk), b""):
-                cancellation.raise_if_cancelled()
-                digest.update(block)
-        if digest.hexdigest() == file.sha256:
-            self._write_record(file)
-            return True
+        if path.stat().st_size == file.size:
+            digest = hashlib.sha256()
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(self._chunk), b""):
+                    cancellation.raise_if_cancelled()
+                    digest.update(block)
+            if digest.hexdigest() == file.sha256:
+                self._write_record(file)
+                return True
         # Replaced or corrupted: never train on it; download the pinned file again.
         path.unlink()
         self._record_path(file).unlink(missing_ok=True)
@@ -183,11 +194,7 @@ class ModelStore:
         """Download every missing file of ``preset`` and return the local paths."""
 
         token = cancellation or CancellationToken()
-        missing = [
-            item
-            for item in preset.files
-            if not self.is_present(item) and not self._reverify(item, token)
-        ]
+        missing = [item for item in preset.files if not self._verify(item, token)]
         if missing:
             self.root.mkdir(parents=True, exist_ok=True)
             needed = sum(item.size - self._part_size(item) for item in missing)
