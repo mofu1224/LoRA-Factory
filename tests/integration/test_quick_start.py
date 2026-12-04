@@ -236,6 +236,42 @@ def test_quick_start_rejects_unknown_presets_and_missing_images(
     assert hub.calls == []
 
 
+def test_concurrent_settings_saves_keep_every_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AI settings (worker thread), theme and destinations (GUI) saved at once all survive."""
+
+    import threading
+    import time
+
+    controller, _hub, _preset = _controller(tmp_path, monkeypatch)
+    original_write = application_service.write_json_atomic
+
+    def slow_write(path: Path, payload: Any) -> None:
+        time.sleep(0.2)  # widen the read-merge-write window
+        original_write(path, payload)
+
+    monkeypatch.setattr(application_service, "write_json_atomic", slow_write)
+    destination = tmp_path / "webui"
+    saves = (
+        lambda: controller.save_assistant_settings({"provider": "ollama", "model": "qwen-vl"}),
+        lambda: controller.save_ui_theme("dark"),
+        lambda: controller.save_destinations(
+            [{"kind": "a1111", "root": str(destination), "enabled": True}]
+        ),
+    )
+    threads = [threading.Thread(target=save) for save in saves]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+
+    for settings in (controller.settings, application_service.default_app_settings()):
+        assert settings.assistant.provider is AssistantProvider.OLLAMA
+        assert settings.ui_theme == "dark"
+        assert [item.root for item in settings.destinations] == [destination]
+
+
 def test_controller_saves_provider_settings_and_filters_codex_checks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

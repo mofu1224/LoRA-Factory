@@ -123,7 +123,9 @@ def build_review_gateway(
             startup_timeout_seconds=settings.codex_startup_timeout_seconds,
             idle_timeout_seconds=settings.codex_idle_timeout_seconds,
             retry_backoff_seconds=settings.codex_retry_backoff_seconds,
-            runtime=codex_runtime,
+            # Honour the "CLI path" setting, which also decides whether Codex counts as
+            # installed; otherwise a different (or missing) codex would be run.
+            runtime=codex_runtime.with_executable(assistant.executable.strip()),
             model=assistant.model,
             effort=assistant.effort,
         )
