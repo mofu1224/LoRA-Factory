@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -29,6 +30,34 @@ from lora_factory.codex.scratch_repo import ScratchRepository
 from lora_factory.core.cancellation import CancellationToken, CancelledError
 from lora_factory.packaging.metadata import sanitize_public_metadata
 from lora_factory.util.hashing import sha256_bytes, sha256_file
+from lora_factory.util.redaction import redact_text
+
+_SECRET_LIKE = re.compile(r"(?i)\b(?:sk|pk|rk|hf|ghp|gho|xox[abp]|aiza)[-_A-Za-z0-9]{6,}")
+
+
+def _failure_detail(events_path: Path) -> str:
+    """Codex's own reason for a failed turn (e.g. an unsupported model), secret-free."""
+
+    try:
+        lines = events_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines[-200:]):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        message: object = None
+        if event.get("type") == "turn.failed" and isinstance(event.get("error"), dict):
+            message = event["error"].get("message")
+        elif event.get("type") == "error":
+            message = event.get("message")
+        if isinstance(message, str) and message.strip():
+            cleaned = _SECRET_LIKE.sub("[redacted]", " ".join(message.split()))
+            return redact_text(cleaned, home=Path.home())[:200]
+    return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,11 +353,12 @@ class CodexGateway:
                     else:
                         break
                 else:
+                    detail = _failure_detail(call.events_path)
                     warning = (
                         "Codex timed out"
                         if process_result.timed_out
                         else f"Codex exited with status {last_exit}"
-                    )
+                    ) + (f": {detail}" if detail else "")
                 if attempt_number < self.max_attempts:
                     wait_for_retry()
 

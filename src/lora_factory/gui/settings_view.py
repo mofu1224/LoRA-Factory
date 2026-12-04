@@ -200,9 +200,10 @@ class AssistantSettingsPanel(QWidget):
     def selected_model(self) -> str:
         text = self.model.currentText().strip()
         index = self.model.findText(text)
-        if index >= 0 and self.model.itemData(index):
-            return str(self.model.itemData(index))
-        return text.split(" — ", 1)[0].strip()
+        if index >= 0:
+            # A listed entry: its data is the model ID ("" for "Default").
+            return str(self.model.itemData(index) or "")
+        return text.split(" — ", 1)[0].strip()  # a model ID typed by hand
 
     def selected_effort(self) -> str:
         return str(self.effort.currentData() or "")
@@ -300,11 +301,12 @@ class AssistantSettingsPanel(QWidget):
     def set_busy(self, busy: bool) -> None:
         for button in (
             self.save_button,
-            self.test_button,
             self.save_key_button,
             self.delete_key_button,
         ):
             button.setEnabled(not busy)
+        # "None" never calls an AI, so there is nothing to test.
+        self.test_button.setEnabled(not busy and self.selected_provider() != "none")
 
     def _save_key(self) -> None:
         secret = self.api_key.text()
@@ -328,7 +330,7 @@ class AssistantSettingsPanel(QWidget):
         for row in (self.base_url, self.api_key_env, self._key_row):
             self._form.setRowVisible(row, uses_api)
         self._form.setRowVisible(self.executable, is_cli)
-        for widget in (self.model, self.effort, self.refresh_models_button):
+        for widget in (self.model, self.effort, self.refresh_models_button, self.test_button):
             widget.setEnabled(not disabled)
         self.send_images.setEnabled(not disabled)
         self.delete_key_button.setEnabled(uses_api and bool(info.get("key_saved")))

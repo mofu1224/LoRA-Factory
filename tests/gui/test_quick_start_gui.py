@@ -437,6 +437,9 @@ def test_assistant_panel_saves_provider_key_and_tests_connection(qtbot: Any) -> 
         "high",
         "max",
     ]
+    panel.model.setCurrentIndex(0)  # "Default (provider setting)" means: no model flag
+    assert panel.selected_model() == ""
+    panel.model.setCurrentIndex(panel.model.findData("opus"))
     panel.effort.setCurrentIndex(panel.effort.findData("high"))
     panel.save_button.click()
     qtbot.waitUntil(lambda: _idle(window), timeout=5000)
@@ -470,3 +473,12 @@ def test_assistant_panel_saves_provider_key_and_tests_connection(qtbot: Any) -> 
     panel.test_button.click()
     qtbot.waitUntil(lambda: _idle(window), timeout=5000)
     assert "answered in 1.2 s" in panel.status.text()
+
+    # "None" never calls an AI: nothing to test, even after a busy/idle cycle.
+    panel.provider.setCurrentIndex(panel.provider.findData("none"))
+    assert not panel.test_button.isEnabled()
+    panel.set_busy(True)
+    panel.set_busy(False)
+    assert not panel.test_button.isEnabled()
+    panel.provider.setCurrentIndex(panel.provider.findData("ollama"))
+    assert panel.test_button.isEnabled()

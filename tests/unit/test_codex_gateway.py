@@ -198,11 +198,9 @@ def test_codex_arguments_require_read_only_ephemeral_structured_exec(tmp_path: P
     config_values = {
         arguments[index + 1] for index, value in enumerate(arguments[:-1]) if value == "--config"
     }
-    assert config_values == {
-        "mcp_servers.blender.enabled=false",
-        "mcp_servers.node_repl.enabled=false",
-        "mcp_servers.unityMCP.enabled=false",
-    }
+    # Without a probed profile nothing is known about the user's MCP servers, and
+    # disabling a name that does not exist would break Codex's config loading.
+    assert config_values == set()
     assert "--ephemeral" in arguments
     disabled_features = {
         arguments[index + 1] for index, value in enumerate(arguments[:-1]) if value == "--disable"
@@ -238,11 +236,52 @@ def test_codex_arguments_attach_each_image_without_shell_string(tmp_path: Path) 
     config_values = {
         arguments[index + 1] for index, value in enumerate(arguments[:-1]) if value == "--config"
     }
-    assert config_values == {
-        "mcp_servers.blender.enabled=false",
-        "mcp_servers.node_repl.enabled=false",
-        "mcp_servers.unityMCP.enabled=false",
+    assert config_values == set()
+
+
+def test_only_mcp_servers_present_in_the_user_config_are_disabled(tmp_path: Path) -> None:
+    from lora_factory.codex.runtime import CodexEnvironmentKind, CodexRuntimeProfile
+
+    call = prepared_scratch_call(tmp_path, image_names=("asset-a.jpg",))
+    profile = CodexRuntimeProfile(
+        executable="codex",
+        environment=CodexEnvironmentKind.DIRECT,
+        configured_mcp_servers=("blender-mcp", "github"),
+    )
+
+    arguments = build_codex_arguments(executable="codex", call=call, prompt="p", profile=profile)
+    config_values = {
+        arguments[index + 1] for index, value in enumerate(arguments[:-1]) if value == "--config"
     }
+
+    assert config_values == {
+        "mcp_servers.blender-mcp.enabled=false",
+        "mcp_servers.github.enabled=false",
+    }
+
+
+def test_codex_failure_reason_comes_from_its_event_stream(tmp_path: Path) -> None:
+    from lora_factory.codex.gateway import _failure_detail
+
+    events = tmp_path / "events.jsonl"
+    events.write_text(
+        "\n".join(
+            (
+                '{"type":"thread.started","thread_id":"x"}',
+                "not json",
+                '{"type":"error","message":"warning before the turn"}',
+                '{"type":"turn.failed","error":{"message":"The \'m\' model is not supported '
+                'when using Codex with a ChatGPT account. key sk-abcdef123456"}}',
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    detail = _failure_detail(events)
+
+    assert detail.startswith("The 'm' model is not supported")
+    assert "sk-abcdef123456" not in detail and "[redacted]" in detail
+    assert _failure_detail(tmp_path / "missing.jsonl") == ""
 
 
 def test_scratch_rejects_image_outside_dedicated_root(tmp_path: Path) -> None:
