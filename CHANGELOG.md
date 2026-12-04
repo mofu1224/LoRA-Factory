@@ -8,13 +8,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
-- SDXL（Illustrious・NoobAI ε/v-pred・Pony・Animagine）に加え、SD 1.x、SD3/3.5、FLUX.1、Chroma、Lumina Image 2.0（Neta Lumina）、Animaのベースモデルを自動判定して学習できます。v-predictionは`--v_parameterization --zero_terminal_snr`で学習します。
+- `Quick start`画面を追加しました。ベースモデルのプリセット（Illustrious-XL v0.1/v2.0、NoobAI-XL ε/v-pred、Animagine XL 4.0、SDXL 1.0、Anima Base v1.0）を選び、画像をドロップすると、5秒のカウントダウン後に学習を自動開始します。プリセットはcommit・サイズ・SHA-256を固定してアプリフォルダー内`models\`へ取得し、中断後は続きから再開します。
+- AIの接続先をCodex CLI、OpenAI、Anthropic、Google Gemini、OpenRouter、Ollama、LM Studio、任意のOpenAI互換API、なしから選べます。APIキーは環境変数か、Windows DPAPIで暗号化した保存先から読みます。設定画面から接続テストができます。
+- 対象のベースモデルをSDXL（Illustrious系・NoobAI ε/v-pred・Animagine）とAnimaに絞り、tensor構成から自動判定して学習します。v-predictionは`--v_parameterization --zero_terminal_snr`で学習します。SD 1.x/2.x、SD3、FLUX.1、Chroma、Luminaは系統名と理由を示して拒否します。
 - GUIを再構築しました。上部の工程ナビ、プロジェクト絞り込み、ライト／ダークテーマ（保存・失敗時の巻き戻しあり）、モデル判定欄と付属ファイル指定を備えます。
 
 ### Changed
 
-- SD 1.x・SDXLの評価画像をcheckpointごとに1プロセスでまとめて生成し、base modelの再読み込みを減らしました。
-- 学習用画像をhard linkで用意し、latentとtext encoder出力をdiskへcacheします。大型モデルは空きVRAMに応じてblock swapとfp8 baseを自動で使います。
+- SDXLの評価画像をcheckpointごとに1プロセスでまとめて生成し、base modelの再読み込みを減らしました。
+- 学習用画像をhard linkで用意し、latentとtext encoder出力をdiskへcacheします。Animaは空きVRAMに応じてblock swapを自動で使います。
+
+### Fixed
+
+- バックグラウンド処理（コピー、昇格、Repair、承認保存など）の完了処理とスレッド終了処理が作業スレッド側で実行され、まれにGUIが異常終了する問題を修正しました。
 - サムネイルを表示サイズで読み込み、ベースモデルのSHA-256を同じファイルについて再計算しません。起動時のSetup確認とGPU検出をbackgroundで行います。
 
 - 設定と学習環境をアプリフォルダー内に保存し、移動後はSetupの`Repair`から環境を再構築できます。
