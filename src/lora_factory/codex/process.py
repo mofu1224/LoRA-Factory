@@ -77,6 +77,8 @@ def build_codex_arguments(
     call: ScratchCall,
     prompt: str,
     profile: CodexRuntimeProfile | None = None,
+    model: str = "",
+    effort: str = "",
 ) -> list[str]:
     """Build an argv-only, read-only structured invocation.
 
@@ -110,6 +112,11 @@ def build_codex_arguments(
         arguments.append("--ephemeral")
     if _profile_supports(profile, "--sandbox"):
         arguments.extend(("--sandbox", "read-only"))
+    if model and _profile_supports(profile, "--model"):
+        arguments.extend(("--model", model))
+    if effort and _profile_supports(profile, "--config"):
+        # Validated as a plain token by AssistantSettings; TOML string syntax.
+        arguments.extend(("--config", f'model_reasoning_effort="{effort}"'))
     if _profile_supports(profile, "--json"):
         arguments.append("--json")
     if _profile_supports(profile, "--output-schema"):

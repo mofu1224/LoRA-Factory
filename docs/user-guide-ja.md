@@ -4,7 +4,7 @@
 
 GitHub ReleasesのWindows ZIPを使う場合は、ZIPとSHA-256 fileをdownloadしてhashを確認し、展開後の`LoRA Factory.exe`を起動します。初回起動時にpin留めした固定版の`uv`と`git`をアプリフォルダー内`tools\`へ取得し、SHA-256を検証してから使用します。PATH上の`uv`や`git`は不要です。Microsoft Visual C++ランタイム（x64）が未導入なら、起動前に同梱の`install_vcredist.cmd`を実行してください。設定、モデルキャッシュ、学習環境、生成物はすべてアプリフォルダー内に保存されます。
 
-AIによる確認は任意機能です。接続先はSettingsの「AI assistant」で、Codex CLI（既定）、OpenAI、Anthropic、Google Gemini、OpenRouter、Ollama、LM Studio、任意のOpenAI互換API、なしから選びます（[10. AIの接続先](#10-aiの接続先)）。Codex CLIを使う場合だけ[Codex CLI公式ドキュメント](https://learn.chatgpt.com/docs/codex/cli)に従ってCLIをinstallし、PowerShellで`codex`を実行して`Sign in with ChatGPT`を選びます。未設定でも他の機能は動作します。
+AIによる確認は任意機能です。接続先はSettingsの「AI assistant」で、CLI経由（Codex〈既定〉、Claude Code、Antigravity `agy`。そのPCにinstallされているものだけ）、API経由（OpenAI、Anthropic、Google Gemini、OpenRouter、任意のOpenAI互換API）、ローカル（Ollama、LM Studio）、なしから選び、ModelとEffortも一覧から選べます（[10. AIの接続先](#10-aiの接続先)）。Codex CLIを使う場合だけ[Codex CLI公式ドキュメント](https://learn.chatgpt.com/docs/codex/cli)に従ってCLIをinstallし、PowerShellで`codex`を実行して`Sign in with ChatGPT`を選びます。未設定でも他の機能は動作します。
 
 source checkoutから起動する場合だけ、初回にPowerShellで次を実行します。
 
@@ -150,24 +150,55 @@ SettingsへA1111、Forge、ComfyUIのrootまたはLoRA folderを登録するとC
 
 AIはdatasetのtag整理、Trigger Word候補、学習計画、学習失敗時の復旧案、最終候補の確認に使います。どの提案もローカルの規則で再検証してから採用し、AIが使えないときは決定論的な規則で学習を続けます。
 
-Settingsの「AI assistant」で次を選び、`Save AI settings`を押します。
+Settingsの「AI assistant」でProviderを選びます。同じサービスでも、サインイン済みのCLI経由とAPIキー経由のどちらでも使えます。
 
-| Provider | 送信先 | 設定 |
+| 経路 | Provider | 送信先 | 必要なもの |
+| --- | --- | --- | --- |
+| CLI | Codex（既定） | OpenAI（ChatGPTアカウント） | Codex CLIのinstallと`codex login` |
+| CLI | Claude Code | Anthropic（Claudeアカウント） | Claude Codeのinstallとsign-in（一度`claude`を起動） |
+| CLI | Antigravity（`agy`） | Google（Antigravityアカウント） | Antigravity CLIのinstallとsign-in（一度`agy`を起動） |
+| API | OpenAI（GPT / Codex models） | OpenAI | `OPENAI_API_KEY`または保存したkey |
+| API | Anthropic（Claude） | Anthropic | `ANTHROPIC_API_KEY`または保存したkey |
+| API | Google Gemini（Antigravityのmodel） | Google | `GEMINI_API_KEY`または保存したkey |
+| API | OpenRouter | OpenRouter | `OPENROUTER_API_KEY`または保存したkey |
+| Local | Ollama / LM Studio | このPC | 画像入力に対応したmodel。keyは不要 |
+| API | Other OpenAI-compatible | 指定したserver | API base URL、必要ならkey |
+| なし | None | なし | ローカルの規則だけを使います |
+
+### CLIの検出
+
+配布版では、CLIはそのPCにinstallされている場合だけ選べます。見つからないCLIは「— not installed」と表示されて選べません（PATH上の`.exe`を探します）。PATHにない場所へinstallした場合は、CLIを選んで`CLI path`に`.exe`の場所を入力します。`.cmd`などのscript経由の起動は安全のため使いません。
+
+### Modelと Effort
+
+Providerを選ぶと、そのProviderで使えるModelとEffort（推論の強さ）を自動で取得し、一覧から選べます。`Refresh list`で取り直せます。一覧にないmodel IDは欄へ直接入力できます。`Default`はそのCLIやserviceの既定値を使います。
+
+| Provider | Modelの取得元 | Effortの取得元 |
 | --- | --- | --- |
-| Codex CLI（既定） | OpenAI（ChatGPTアカウント） | Codex CLIのinstallとlogin。Model欄は使いません |
-| OpenAI API | OpenAI | Model ID、`OPENAI_API_KEY`または保存したkey |
-| Anthropic API（Claude） | Anthropic | Model ID（空欄なら`claude-sonnet-5-5`）、`ANTHROPIC_API_KEY`または保存したkey |
-| Google Gemini API | Google | Model ID、`GEMINI_API_KEY`または保存したkey |
-| OpenRouter | OpenRouter | Model slug、`OPENROUTER_API_KEY`または保存したkey |
-| Ollama / LM Studio | このPC | 画像入力に対応したmodel名。keyは不要 |
-| Other OpenAI-compatible API | 指定したserver | API base URL、Model ID、必要ならkey |
-| None | なし | ローカルの規則だけを使います |
+| Codex CLI | `codex debug models`（画像入力に対応した表示対象model） | modelごとの対応段階（例: low〜max） |
+| Claude Code | `claude --help`の別名（opus、sonnet、haikuなど） | `claude --help`の`--effort`の選択肢 |
+| Antigravity | `agy models` | `agy --help`の`--effort`の選択肢 |
+| OpenAI互換API | `GET <API base URL>/models` | low / medium / high（`reasoning_effort`として送信） |
+| Anthropic API | `GET /v1/models` | なし（回答形式を固定する呼び出しと併用できないため） |
+
+一覧の取得ではmodelに処理をさせないため、利用枠は消費しません（API keyが必要なProviderは、keyを保存するか環境変数を設定してから取得します）。
+
+### CLI経由の動き
+
+- Codexは`--sandbox read-only`、保存しないsessionで実行し、選んだModelを`--model`、Effortを`model_reasoning_effort`として渡します。
+- Claude Codeは`-p`の非対話モードで、回答の形をJSON Schemaで固定し（`--json-schema`）、独自のsystem prompt、`--safe-mode`（CLAUDE.md・skill・plugin・MCPを読み込まない）、session非保存で実行します。画像がない呼び出しではtoolを使わせず、画像がある場合は`Read`だけを許可し、`--restricted`で1回ごとの作業folderの中に限定します。依頼内容は標準入力で渡します。
+- Antigravityは`-p`、`--json-schema`、`--mode plan`、`--sandbox`で実行し、1回ごとの作業folderに置いた依頼file（`request.md`）と画像を読ませます。
+- 作業folderにはサニタイズ済みのデータと縮小画像の複製だけを置き、呼び出しが終わると削除します。CLIへ渡す環境変数はOSのpath類と、そのCLIのsign-inに必要なもの（proxy設定を含む）だけです。
+
+### 共通
+
+`Save AI settings`で保存します。
 
 - Model・API base URL・Key variableは空欄なら各Providerの既定値を使います（欄の薄い文字が既定値です）。
 - `Save key`はAPIキーをWindowsのデータ保護API（DPAPI）で現在のWindowsユーザー用に暗号化し、`data\secrets\`へ保存します。環境変数があればそちらを優先します。keyは設定file、project、log、auditに書きません。
 - `Send resized image copies`を外すと画像を送りません。この場合、画像を使うtag整理はローカルの規則で行います。
 - 暗号化されていない`http://`は`localhost`などこのPC内のserverにだけ使えます。URLにユーザー名やパスワードは含められません。
 - `Test connection`は小さな確認requestを1回送り、応答時間か失敗理由を表示します。
-- Codex CLI以外を選ぶと、SetupのCodex関連checkの代わりに「AI Assistant」checkを表示します（通信はせず、設定とkeyの有無だけを確認します）。
+- Codex CLI以外を選ぶと、SetupのCodex関連checkの代わりに「AI Assistant」checkを表示します（modelは呼ばず、CLIのinstallや設定・keyの有無だけを確認します）。
 
 OpenAI互換APIでは構造化出力（JSON Schema）を使い、serverが対応していない場合はprompt内のschemaだけで1回再試行します。AnthropicではJSON Schemaを入力とするtool呼び出しで回答を受け取ります。

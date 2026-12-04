@@ -130,6 +130,22 @@ def test_compatible_server_without_json_schema_is_retried_with_prompt_only(
     assert "Authorization" not in transport.calls[0][1]
 
 
+def test_reasoning_effort_is_sent_and_dropped_when_a_server_rejects_it(tmp_path: Path) -> None:
+    transport = _Transport(
+        [
+            HttpReply(400, b'{"error": {"message": "unknown parameter reasoning_effort"}}'),
+            _openai_reply(json.dumps(REVIEW_ANSWER)),
+        ]
+    )
+    gateway = _gateway(tmp_path, AssistantProvider.OPENAI, transport, effort="high")
+
+    result = gateway.review(CodexTaskType.DATASET_REVIEW, {"x": 1}, allow_fallback=False)
+
+    assert not result.audit.fallback_used
+    assert transport.calls[0][2]["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in transport.calls[1][2]
+
+
 def test_anthropic_uses_forced_tool_and_reads_tool_input(tmp_path: Path) -> None:
     reply = {
         "content": [

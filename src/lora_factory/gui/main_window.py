@@ -69,6 +69,10 @@ class MainWindow(QMainWindow):
         self._startup_worker: ApplicationActionWorker | None = None
         self._active_config: ProjectConfig | None = None
         self._quick_start_running = False
+        self._assistant_models_listed = False
+        self._models_thread: QThread | None = None
+        self._models_worker: ApplicationActionWorker | None = None
+        self._pending_models_request: dict[str, Any] | None = None
         self._pending_refinement_project_id = ""
         self._recent_values: list[dict[str, Any]] = []
         self.setWindowTitle("LoRA Factory")
@@ -344,6 +348,8 @@ class MainWindow(QMainWindow):
         self.settings_view.assistant.key_save_requested.connect(self._save_assistant_key)
         self.settings_view.assistant.key_delete_requested.connect(self._delete_assistant_key)
         self.settings_view.assistant.test_requested.connect(self._test_assistant)
+        self.settings_view.assistant.models_requested.connect(self._list_assistant_models)
+        self.pages.currentChanged.connect(self._maybe_list_assistant_models)
         self.settings_button.clicked.connect(
             lambda: self.pages.setCurrentWidget(self.settings_view)
         )
@@ -535,6 +541,59 @@ class MainWindow(QMainWindow):
             panel.show_message(message, error=True)
 
         self._launch_action(action, done, failed)
+
+    def _list_assistant_models(self, values: Mapping[str, Any]) -> None:
+        """List models on a dedicated thread so copy/promote/repair are never blocked."""
+
+        panel = self.settings_view.assistant
+        method = getattr(self.controller, "assistant_models", None)
+        if not callable(method):
+            panel.set_models_failed("this build cannot list models")
+            return
+        if self._models_thread is not None:
+            self._pending_models_request = dict(values)  # run the latest after this one
+            return
+        request = dict(values)
+        thread = QThread(self)
+        thread.setObjectName("assistant-models")
+        worker = ApplicationActionWorker(lambda: method(request))
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.completed.connect(self._assistant_models_ready)
+        worker.failed.connect(self._assistant_models_failed)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        self._models_thread = thread
+        self._models_worker = worker
+        thread.start()
+
+    @Slot(object)
+    def _assistant_models_ready(self, result: object) -> None:
+        self._assistant_models_listed = True
+        self.settings_view.assistant.set_models(as_mapping(result))
+
+    @Slot(str)
+    def _assistant_models_failed(self, message: str) -> None:
+        self.settings_view.assistant.set_models_failed(message)
+
+    def _models_thread_finished(self) -> None:
+        self._models_thread = None
+        self._models_worker = None
+        pending, self._pending_models_request = self._pending_models_request, None
+        if pending is not None:
+            self._list_assistant_models(pending)
+
+    def _maybe_list_assistant_models(self, *_args: object) -> None:
+        """List models the first time Settings opens (CLIs answer in seconds)."""
+
+        if (
+            self.pages.currentWidget() is self.settings_view
+            and not self._assistant_models_listed
+            and callable(getattr(self.controller, "assistant_models", None))
+        ):
+            self.settings_view.assistant.request_models()
 
     def _save_assistant(self, values: Mapping[str, Any]) -> None:
         method = getattr(self.controller, "save_assistant_settings", None)
@@ -785,6 +844,8 @@ class MainWindow(QMainWindow):
             self._action_thread_finished(thread)
         elif thread is self._startup_thread:
             self._startup_thread_finished(thread)
+        elif thread is self._models_thread:
+            self._models_thread_finished()
 
     @Slot(object)
     def _action_completed(self, result: object) -> None:
@@ -1109,6 +1170,11 @@ class MainWindow(QMainWindow):
         return button
 
     def closeEvent(self, event: Any) -> None:
+        if self._models_thread is not None and not self._models_thread.wait(5000):
+            # Destroying a running QThread aborts the process; the listing is bounded.
+            event.ignore()
+            self.statusBar().showMessage("Still listing AI models. Close again shortly.")
+            return
         if self._startup_thread is not None and not self._startup_thread.wait(5000):
             # Destroying a running QThread aborts the process; wait for the probes.
             event.ignore()

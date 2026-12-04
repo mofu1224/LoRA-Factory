@@ -219,6 +219,9 @@ class HttpAssistantGateway:
                 "type": "json_schema",
                 "json_schema": {"name": "lora_factory_review", "strict": True, "schema": schema},
             }
+            if self.settings.effort:
+                # Dropped together with response_format when a server rejects either.
+                body["reasoning_effort"] = self.settings.effort
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"

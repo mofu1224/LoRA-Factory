@@ -17,9 +17,11 @@ LoRA Factory は、Windows 11 向けのGUIツールです。
 系統はcheckpointのtensor構成から自動判定し、固定版sd-scripts（v0.11.1）の対応する学習スクリプトで学習します。
 SD 1.x/2.x、SD3、FLUX.1、Chroma、Lumina Image 2.0は対象外で、選ぶと理由を表示して止まります。
 
-AIによる確認（タグの整理、学習計画、最終候補の確認）の接続先は、Codex CLI、OpenAI、
-Anthropic（Claude）、Google Gemini、OpenRouter、Ollama、LM Studio、任意のOpenAI互換API、
-または「なし」から選べます。AIの提案は常にローカルの規則で検証され、AIが使えなくても学習は続きます。
+AIによる確認（タグの整理、学習計画、最終候補の確認）の接続先は、CLI経由（Codex、Claude Code、
+Antigravity `agy`。そのPCにinstallされているものだけ選べます）、API経由（OpenAI、Anthropic、
+Google Gemini、OpenRouter、任意のOpenAI互換API）、ローカル（Ollama、LM Studio）、「なし」から選べます。
+選んだ接続先で使えるModelとEffortは自動で取得して一覧から選べます。AIの提案は常にローカルの規則で
+検証され、AIが使えなくても学習は続きます。
 
 - 画像取り込み
 - 検査・前処理
@@ -73,14 +75,19 @@ Python、Git、uv、Codex CLIの事前インストールは不要です。AIの�
 #### AIの接続先を選ぶ（任意）
 
 `Settings`の「AI assistant」で接続先を選び、`Save AI settings`で保存します。既定はCodex CLIです。
+接続先を選ぶと、使えるModelとEffort（推論の強さ）を自動で取得して一覧に出します（`Refresh list`で再取得、一覧にないIDは直接入力も可）。
 
-| 接続先 | 必要なもの |
-| --- | --- |
-| Codex CLI | Codex CLIのインストールとChatGPTでのログイン（下記） |
-| OpenAI / Anthropic / Google Gemini / OpenRouter | APIキーとモデルID（Anthropicは既定で`claude-sonnet-5-5`） |
-| Ollama / LM Studio | このPCで動くサーバーと、画像入力に対応したモデル名。画像はPCの外へ出ません |
-| その他のOpenAI互換API | API base URL、モデルID、必要ならAPIキー |
-| なし | 不要。ローカルの規則だけでタグとTrigger Wordを決めます |
+| 経路 | 接続先 | 必要なもの |
+| --- | --- | --- |
+| CLI | Codex / Claude Code / Antigravity（`agy`） | そのCLIのインストールとサインイン。インストールされていないCLIは選べません |
+| API | OpenAI / Anthropic / Google Gemini / OpenRouter | APIキー（Anthropicのモデルは既定で`claude-sonnet-5-5`） |
+| Local | Ollama / LM Studio | このPCで動くサーバーと、画像入力に対応したモデル。画像はPCの外へ出ません |
+| API | その他のOpenAI互換API | API base URL、必要ならAPIキー |
+| なし | なし | 不要。ローカルの規則だけでタグとTrigger Wordを決めます |
+
+CLI経由では、1回ごとの作業フォルダーにサニタイズ済みのデータと縮小画像の複製だけを置き、読み取り専用
+（Codexは`--sandbox read-only`、Claude Codeは`Read`のみ＋`--restricted`、Antigravityは`--mode plan`と`--sandbox`）
+・セッション非保存で実行し、終わったらフォルダーを削除します。モデルとEffortの一覧取得は利用枠を消費しません。
 
 APIキーは環境変数（例: `OPENAI_API_KEY`）から読むか、`Save key`でWindowsのデータ保護API（DPAPI）で
 暗号化して`data\secrets\`へ保存します。平文では保存せず、別のWindowsユーザーやPCへフォルダーを

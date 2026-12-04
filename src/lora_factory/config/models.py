@@ -339,6 +339,8 @@ class AssistantProvider(StrEnum):
     """Service that reviews captions, plans and checkpoints (all advisory)."""
 
     CODEX_CLI = "codex_cli"
+    CLAUDE_CLI = "claude_cli"
+    ANTIGRAVITY_CLI = "antigravity_cli"
     OPENAI = "openai"
     ANTHROPIC = "anthropic"
     GEMINI = "gemini"
@@ -350,6 +352,7 @@ class AssistantProvider(StrEnum):
 
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_CLI_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$")
 
 
 class AssistantSettings(FrozenModel):
@@ -357,16 +360,33 @@ class AssistantSettings(FrozenModel):
 
     provider: AssistantProvider = AssistantProvider.CODEX_CLI
     model: Annotated[str, Field(max_length=200)] = ""
+    effort: Annotated[str, Field(max_length=32)] = ""
     base_url: Annotated[str, Field(max_length=500)] = ""
     api_key_env: Annotated[str, Field(max_length=64)] = ""
+    executable: Annotated[str, Field(max_length=500)] = ""
     send_images: bool = True
 
-    @field_validator("model", "base_url", "api_key_env")
+    @field_validator("model", "effort", "base_url", "api_key_env", "executable")
     @classmethod
     def strip_text(cls, value: str) -> str:
         if any(ord(char) < 32 for char in value):
             raise ValueError("Assistant settings cannot contain control characters")
         return value.strip()
+
+    @field_validator("model", "effort")
+    @classmethod
+    def validate_cli_token(cls, value: str) -> str:
+        # Model IDs and effort levels are passed to CLIs as single arguments.
+        if value and not _CLI_TOKEN.match(value):
+            raise ValueError("Model and effort may only contain letters, digits and . _ - : / @")
+        return value
+
+    @field_validator("executable")
+    @classmethod
+    def validate_executable(cls, value: str) -> str:
+        if value and not value.lower().endswith(".exe") and "." in Path(value).name:
+            raise ValueError("A custom CLI path must point to an executable (.exe) file")
+        return value
 
     @field_validator("api_key_env")
     @classmethod

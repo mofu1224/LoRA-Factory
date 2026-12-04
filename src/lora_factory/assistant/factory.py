@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
+from lora_factory.assistant.cli_gateway import CliAssistantGateway, CliRunner
 from lora_factory.assistant.credentials import CredentialStore, CredentialStoreError
 from lora_factory.assistant.http_gateway import HttpAssistantGateway, Transport
 from lora_factory.assistant.providers import (
@@ -17,6 +18,7 @@ from lora_factory.assistant.providers import (
     effective_base_url,
     effective_key_env,
     effective_model,
+    find_cli,
     provider_spec,
 )
 from lora_factory.codex.fallback import deterministic_fallback
@@ -108,6 +110,7 @@ def build_review_gateway(
     codex_runtime: CodexRuntimeAdapter,
     secrets_root: Path,
     transport: Transport | None = None,
+    cli_runner: CliRunner | None = None,
 ) -> ReviewGateway:
     assistant = settings.assistant
     spec = provider_spec(assistant.provider)
@@ -121,6 +124,17 @@ def build_review_gateway(
             idle_timeout_seconds=settings.codex_idle_timeout_seconds,
             retry_backoff_seconds=settings.codex_retry_backoff_seconds,
             runtime=codex_runtime,
+            model=assistant.model,
+            effort=assistant.effort,
+        )
+    if spec.protocol in {WireProtocol.CLAUDE_CLI, WireProtocol.ANTIGRAVITY_CLI}:
+        return CliAssistantGateway(
+            spec,
+            assistant,
+            executable=find_cli(spec, assistant.executable),
+            scratch_root=settings.codex_runtime_root,
+            timeout_seconds=settings.codex_timeout_seconds,
+            runner=cli_runner,
         )
     return HttpAssistantGateway(
         spec,
@@ -141,19 +155,34 @@ class AssistantStatus:
 
 
 def assistant_status(settings: AssistantSettings, secrets_root: Path) -> AssistantStatus:
-    """Configuration-only readiness (no network call); Codex CLI is checked elsewhere."""
+    """Configuration-only readiness (no model call); Codex sign-in is checked by Setup."""
 
     spec = provider_spec(settings.provider)
     if spec.protocol is WireProtocol.DISABLED:
         return AssistantStatus(True, spec.label, "Deterministic local rules only", False)
-    if spec.protocol is WireProtocol.CODEX_CLI:
-        return AssistantStatus(True, spec.label, "Checked by the Codex CLI setup checks", True)
+    if spec.is_cli:
+        executable = find_cli(spec, settings.executable)
+        if executable is None:
+            return AssistantStatus(
+                False, spec.label, f"not installed on this PC. {spec.install_hint}", True
+            )
+        choice = ", ".join(
+            item
+            for item in (
+                f"model {settings.model}" if settings.model else "CLI default model",
+                f"effort {settings.effort}" if settings.effort else "",
+            )
+            if item
+        )
+        return AssistantStatus(True, spec.label, f"{choice}; {Path(executable).name} found", True)
     problems: list[str] = []
     if not effective_base_url(settings):
         problems.append("base URL is not set")
     model = effective_model(settings)
     if not model:
         problems.append("model ID is not set")
+    if settings.effort:
+        model = f"{model} ({settings.effort})"
     key_source = ""
     if spec.requires_key:
         store = CredentialStore(secrets_root)

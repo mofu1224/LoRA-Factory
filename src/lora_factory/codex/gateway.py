@@ -91,6 +91,8 @@ class CodexGateway:
         idle_timeout_seconds: float | None = None,
         retry_backoff_seconds: float = 0.0,
         runtime: CodexRuntimeAdapter | None = None,
+        model: str = "",
+        effort: str = "",
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("Codex timeout must be positive")
@@ -110,6 +112,8 @@ class CodexGateway:
         self.idle_timeout_seconds = idle_timeout_seconds
         self.retry_backoff_seconds = retry_backoff_seconds
         self.runtime = runtime or CodexRuntimeAdapter(executable=executable)
+        self.model = model
+        self.effort = effort
 
     def version(self) -> str | None:
         resolved = self.runtime.resolve_executable()
@@ -271,6 +275,8 @@ class CodexGateway:
                     call=call,
                     prompt=prompt,
                     profile=selected_profile,
+                    model=self.model,
+                    effort=self.effort,
                 )
                 process_kwargs: dict[str, Any] = {
                     "call": call,

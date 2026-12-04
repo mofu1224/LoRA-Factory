@@ -76,6 +76,10 @@ GPUS = (
 )
 
 
+def _idle(window: MainWindow) -> bool:
+    return window._action_thread is None and window._models_thread is None
+
+
 def _images(root: Path, count: int) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     for index in range(count):
@@ -135,7 +139,28 @@ class QuickController:
 
     def assistant_providers(self) -> Sequence[Mapping[str, Any]]:
         return (
-            {"provider": "codex_cli", "label": "Codex CLI", "remote": True},
+            {
+                "provider": "codex_cli",
+                "label": "CLI · Codex",
+                "remote": True,
+                "is_cli": True,
+                "installed": True,
+            },
+            {
+                "provider": "claude_cli",
+                "label": "CLI · Claude Code",
+                "remote": True,
+                "is_cli": True,
+                "installed": True,
+            },
+            {
+                "provider": "antigravity_cli",
+                "label": "CLI · Antigravity (agy)",
+                "remote": True,
+                "is_cli": True,
+                "installed": False,
+                "install_hint": "Install the Antigravity CLI",
+            },
             {
                 "provider": "anthropic",
                 "label": "Anthropic API (Claude)",
@@ -166,6 +191,36 @@ class QuickController:
 
     def test_assistant(self) -> Mapping[str, Any]:
         return {"provider": "codex_cli", "label": "Codex CLI", "ok": True, "duration_seconds": 1.2}
+
+    def assistant_models(self, values: Mapping[str, Any]) -> Mapping[str, Any]:
+        self.model_requests = [*getattr(self, "model_requests", []), dict(values)]
+        if values["provider"] == "claude_cli":
+            return {
+                "provider": "claude_cli",
+                "models": [
+                    {"id": "opus", "label": "opus", "efforts": ["low", "high", "max"]},
+                    {"id": "haiku", "label": "haiku", "efforts": []},
+                ],
+                "efforts": ["low", "medium", "high", "xhigh", "max"],
+                "source": "claude --help",
+                "error": "",
+            }
+        if values["provider"] == "codex_cli":
+            return {
+                "provider": "codex_cli",
+                "models": [
+                    {
+                        "id": "gpt-test",
+                        "label": "GPT Test",
+                        "efforts": ["low", "medium", "high"],
+                        "default_effort": "medium",
+                    }
+                ],
+                "efforts": ["low", "medium", "high"],
+                "source": "codex debug models",
+                "error": "",
+            }
+        return {"provider": values["provider"], "models": [], "efforts": [], "error": ""}
 
 
 def test_count_images_reads_files_folders_and_subfolders(tmp_path: Path) -> None:
@@ -356,23 +411,56 @@ def test_assistant_panel_saves_provider_key_and_tests_connection(qtbot: Any) -> 
     panel = window.settings_view.assistant
 
     assert panel.selected_provider() == "codex_cli"
-    assert not panel.model.isEnabled()
+    # Opening Settings lists the current provider's models on their own thread, so
+    # copy / promote / repair actions are never refused meanwhile.
+    window.pages.setCurrentWidget(window.settings_view)
+    assert window._action_thread is None
+    qtbot.waitUntil(lambda: _idle(window), timeout=5000)
+    assert panel.model.findData("gpt-test") > 0
+    assert "1 models available" in panel.models_status.text()
+
+    # A CLI that is not installed on this PC cannot be chosen.
+    agy_index = panel.provider.findData("antigravity_cli")
+    assert "not installed" in panel.provider.itemText(agy_index)
+    item_model = panel.provider.model()
+    assert not item_model.flags(item_model.index(agy_index, 0)) & Qt.ItemFlag.ItemIsEnabled
+
+    # Choosing Claude Code fetches its models; the effort list follows the model.
+    panel.provider.setCurrentIndex(panel.provider.findData("claude_cli"))
+    qtbot.waitUntil(lambda: _idle(window), timeout=5000)
+    assert controller.model_requests[-1]["provider"] == "claude_cli"
+    assert not panel.base_url.isVisibleTo(panel)  # API fields are hidden for CLIs
+    panel.model.setCurrentIndex(panel.model.findData("opus"))
+    assert [panel.effort.itemData(i) for i in range(panel.effort.count())] == [
+        "",
+        "low",
+        "high",
+        "max",
+    ]
+    panel.effort.setCurrentIndex(panel.effort.findData("high"))
+    panel.save_button.click()
+    qtbot.waitUntil(lambda: _idle(window), timeout=5000)
+    saved = controller.saved_assistant[-1]
+    assert (saved["provider"], saved["model"], saved["effort"]) == ("claude_cli", "opus", "high")
+
     panel.provider.setCurrentIndex(panel.provider.findData("anthropic"))
-    assert panel.model.isEnabled()
-    assert panel.model.placeholderText() == "claude-sonnet-5-5"
+    qtbot.waitUntil(lambda: _idle(window), timeout=5000)
+    line_edit = panel.model.lineEdit()
+    assert line_edit is not None and line_edit.placeholderText() == "claude-sonnet-5-5"
     assert panel.api_key_env.placeholderText() == "ANTHROPIC_API_KEY"
 
     panel.api_key.setText("sk-ant-gui-value")
     panel.save_key_button.click()
-    qtbot.waitUntil(lambda: window._action_thread is None, timeout=5000)
+    qtbot.waitUntil(lambda: _idle(window), timeout=5000)
     assert controller.saved_keys == [("anthropic", "sk-ant-gui-value")]
     assert panel.api_key.text() == ""
 
     panel.provider.setCurrentIndex(panel.provider.findData("ollama"))
-    panel.model.setText("qwen-vl")
+    qtbot.waitUntil(lambda: _idle(window), timeout=5000)
+    panel.model.setEditText("qwen-vl")  # a model ID typed by hand
     checks_before = controller.setup_calls
     panel.save_button.click()
-    qtbot.waitUntil(lambda: window._action_thread is None, timeout=5000)
+    qtbot.waitUntil(lambda: _idle(window), timeout=5000)
     assert controller.setup_calls == checks_before + 1  # Setup reflects the new provider
     assert controller.saved_assistant[-1]["provider"] == "ollama"
     assert controller.saved_assistant[-1]["model"] == "qwen-vl"
@@ -380,5 +468,5 @@ def test_assistant_panel_saves_provider_key_and_tests_connection(qtbot: Any) -> 
     assert "runs on this PC" in notice
 
     panel.test_button.click()
-    qtbot.waitUntil(lambda: window._action_thread is None, timeout=5000)
+    qtbot.waitUntil(lambda: _idle(window), timeout=5000)
     assert "answered in 1.2 s" in panel.status.text()

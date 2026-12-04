@@ -33,10 +33,17 @@ from lora_factory.application.refinement_review import (
     refinement_fingerprint,
 )
 from lora_factory.application.setup_status import build_setup_checks
+from lora_factory.assistant.cli_gateway import CliRunner
 from lora_factory.assistant.credentials import CredentialStore
-from lora_factory.assistant.factory import ReviewGateway, assistant_status, build_review_gateway
+from lora_factory.assistant.discovery import CommandRunner, HttpGetter, discover_models
+from lora_factory.assistant.factory import (
+    ReviewGateway,
+    assistant_status,
+    build_review_gateway,
+    resolve_api_key,
+)
 from lora_factory.assistant.http_gateway import Transport as AssistantTransport
-from lora_factory.assistant.providers import PROVIDER_SPECS, provider_spec
+from lora_factory.assistant.providers import PROVIDER_SPECS, find_cli, provider_spec
 from lora_factory.caption.audit import audit_captions, has_semantic_tag
 from lora_factory.caption.managed_wd14 import ManagedWD14Tagger
 from lora_factory.caption.refinement import (
@@ -433,6 +440,9 @@ class LoRAFactoryController:
         model_store: ModelStore | None = None,
         model_presets: Sequence[BaseModelPreset] | None = None,
         assistant_transport: AssistantTransport | None = None,
+        assistant_cli_runner: CliRunner | None = None,
+        assistant_command_runner: CommandRunner | None = None,
+        assistant_http_get: HttpGetter | None = None,
     ) -> None:
         configure_process_environment()
         self.settings = settings or default_app_settings()
@@ -452,6 +462,9 @@ class LoRAFactoryController:
         self._presets = tuple(model_presets or BASE_MODEL_PRESETS)
         self._secrets = CredentialStore(app_paths.secrets_root_in(app_root))
         self._assistant_transport = assistant_transport
+        self._assistant_cli_runner = assistant_cli_runner
+        self._assistant_command_runner = assistant_command_runner
+        self._assistant_http_get = assistant_http_get
 
     def discover_gpus(self) -> Sequence[GpuDevice]:
         return discover_nvidia_gpus()
@@ -491,23 +504,54 @@ class LoRAFactoryController:
             codex_runtime=self._codex_runtime,
             secrets_root=self._secrets.root,
             transport=self._assistant_transport,
+            cli_runner=self._assistant_cli_runner,
         )
 
     def assistant_providers(self) -> Sequence[Mapping[str, Any]]:
-        return tuple(
-            {
-                "provider": spec.provider.value,
-                "label": spec.label,
-                "default_base_url": spec.default_base_url,
-                "default_key_env": spec.default_key_env,
-                "default_model": spec.default_model,
-                "model_hint": spec.model_hint,
-                "requires_key": spec.requires_key,
-                "remote": spec.remote,
-                "key_saved": self._secrets.available() and self._secrets.has_key(spec.provider),
-            }
-            for spec in PROVIDER_SPECS.values()
-        )
+        """Every provider, with ``installed`` telling whether a CLI exists on this PC."""
+
+        configured_executable = self.settings.assistant.executable
+        values: list[dict[str, Any]] = []
+        for spec in PROVIDER_SPECS.values():
+            executable = (
+                find_cli(
+                    spec,
+                    configured_executable
+                    if spec.provider is self.settings.assistant.provider
+                    else "",
+                )
+                if spec.is_cli
+                else None
+            )
+            values.append(
+                {
+                    "provider": spec.provider.value,
+                    "label": spec.label,
+                    "route": spec.route.value,
+                    "is_cli": spec.is_cli,
+                    "installed": executable is not None or not spec.is_cli,
+                    "install_hint": spec.install_hint,
+                    "default_base_url": spec.default_base_url,
+                    "default_key_env": spec.default_key_env,
+                    "default_model": spec.default_model,
+                    "model_hint": spec.model_hint,
+                    "requires_key": spec.requires_key,
+                    "remote": spec.remote,
+                    "key_saved": self._secrets.available() and self._secrets.has_key(spec.provider),
+                }
+            )
+        return tuple(values)
+
+    def assistant_models(self, values: Mapping[str, Any]) -> Mapping[str, Any]:
+        """List models and effort levels for the provider being edited (not yet saved)."""
+
+        assistant = AssistantSettings.model_validate(dict(values))
+        return discover_models(
+            assistant,
+            api_key=resolve_api_key(assistant, self._secrets),
+            run=self._assistant_command_runner,
+            get=self._assistant_http_get,
+        ).as_dict()
 
     def assistant_state(self) -> Mapping[str, Any]:
         status = assistant_status(self.settings.assistant, self._secrets.root)

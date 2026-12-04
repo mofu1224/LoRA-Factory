@@ -262,3 +262,34 @@ def test_controller_saves_provider_settings_and_filters_codex_checks(
     with pytest.raises(ValueError):
         controller.save_assistant_settings({"provider": "openai", "base_url": "http://x.org"})
     assert controller.settings.assistant.provider is AssistantProvider.OPENROUTER
+
+
+def test_controller_marks_missing_clis_and_lists_models_of_installed_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import lora_factory.assistant.discovery as discovery_module
+
+    controller, _hub, _preset = _controller(tmp_path, monkeypatch)
+    claude_exe = tmp_path / "claude.exe"
+    claude_exe.write_bytes(b"MZ")
+
+    def fake_find(spec: Any, executable: str = "") -> str | None:
+        return str(claude_exe) if spec.provider is AssistantProvider.CLAUDE_CLI else None
+
+    monkeypatch.setattr(application_service, "find_cli", fake_find)
+    monkeypatch.setattr(discovery_module, "find_cli", fake_find)
+    providers = {item["provider"]: item for item in controller.assistant_providers()}
+    assert providers["claude_cli"]["installed"] is True
+    assert providers["antigravity_cli"]["installed"] is False
+    assert providers["codex_cli"]["installed"] is False
+    assert providers["openai"]["installed"] is True  # APIs need no local install
+    assert providers["claude_cli"]["route"] == "cli"
+
+    controller._assistant_command_runner = lambda argv, timeout: (
+        "--effort <level> (low, medium, high)\n--model <model> (e.g. 'opus', or 'sonnet')"
+    )
+    catalog = controller.assistant_models({"provider": "claude_cli"})
+    assert [model["id"] for model in catalog["models"]] == ["opus", "sonnet", "haiku"]
+    assert catalog["efforts"] == ["low", "medium", "high"]
+    missing = controller.assistant_models({"provider": "antigravity_cli"})
+    assert missing["installed"] is False and "not installed" in missing["error"]
