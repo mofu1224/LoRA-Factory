@@ -513,3 +513,25 @@ def test_closing_the_window_never_starts_a_queued_model_listing(qtbot: Any) -> N
     assert calls == ["claude_cli"]
     assert window._models_thread is None
     assert window._pending_models_request is None
+
+
+def test_rapid_provider_switches_list_models_without_qthreads(qtbot: Any) -> None:
+    """Many back-to-back listings settle on the latest request and never touch QThread.
+
+    Regression: creating and destroying one QThread per listing intermittently aborted
+    Qt (or deadlocked on the GIL) while switching providers.
+    """
+
+    from PySide6.QtCore import QThread
+
+    controller = QuickController()
+    window = MainWindow(controller)  # type: ignore[arg-type]
+    qtbot.addWidget(window)
+    threads_before = len(window.findChildren(QThread))
+    for index in range(40):
+        window._list_assistant_models({"provider": ("claude_cli", "ollama")[index % 2], "n": index})
+    qtbot.waitUntil(lambda: _idle(window), timeout=10_000)
+
+    assert controller.model_requests[0]["n"] == 0
+    assert controller.model_requests[-1]["n"] == 39  # only the latest queued request runs
+    assert len(window.findChildren(QThread)) == threads_before
