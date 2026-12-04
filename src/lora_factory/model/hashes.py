@@ -55,6 +55,21 @@ def cached_sha256_file(path: Path) -> str:
     return digest
 
 
+def remember_sha256(path: Path, digest: str) -> None:
+    """Record a hash that was just computed from the full file contents.
+
+    Overwrites any entry for the same (path, size, mtime): a coarse filesystem clock
+    can give a replaced file the same key, and the fresh digest is the truth.
+    """
+
+    key = _cache_key(path)
+    with _cache_lock:
+        _cache[key] = digest
+        _cache.move_to_end(key)
+        while len(_cache) > _CACHE_LIMIT:
+            _cache.popitem(last=False)
+
+
 def clear_hash_cache() -> None:
     with _cache_lock:
         _cache.clear()

@@ -127,14 +127,32 @@ def test_replaced_cached_file_of_the_same_size_is_never_reused(tmp_path: Path) -
     calls = len(server.calls)
 
     # Same size, different bytes (a corrupted or swapped file at the cached path).
+    # A coarse filesystem clock may even keep the modification time, so the GUI
+    # status can still say "downloaded"; ensure() must not trust it.
     target.write_bytes(b"X" * len(content))
-    assert not store.is_ready(preset)
 
     resolved = store.ensure(preset)
 
     assert len(server.calls) == calls + 1  # the pinned file was fetched again
     assert resolved.base_model.read_bytes() == content
     assert store.is_ready(preset)
+
+
+def test_ensure_shares_its_verified_hash_with_the_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import lora_factory.model.hashes as hashes
+
+    content = b"checkpoint" * 50
+    preset, files = _preset(tmp_path, content)
+    store = ModelStore(tmp_path / "models", transport=_Server(files), chunk_bytes=64)
+    target = store.ensure(preset).base_model
+
+    def no_second_read(path: Path, **_kwargs: object) -> str:
+        raise AssertionError(f"{path} was hashed twice")
+
+    monkeypatch.setattr(hashes, "sha256_file", no_second_read)
+    assert hashes.cached_sha256_file(target) == hashlib.sha256(content).hexdigest()
 
 
 def test_verified_file_without_a_record_is_hashed_once_and_kept(tmp_path: Path) -> None:
