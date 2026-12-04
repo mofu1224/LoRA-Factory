@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -135,16 +134,7 @@ class PresetProfile(ProfileModel):
 
 
 def default_preset_path(kind: PresetKind, *, repository_root: Path | None = None) -> Path:
-    root = repository_root
-    if root is None:
-        bundle_root = (
-            getattr(sys, "_MEIPASS", None) if bool(getattr(sys, "frozen", False)) else None
-        )
-        root = (
-            Path(bundle_root).resolve(strict=True)
-            if isinstance(bundle_root, str)
-            else Path(__file__).resolve().parents[3]
-        )
+    root = repository_root if repository_root is not None else Path(__file__).resolve().parents[3]
     return root / "presets" / f"{kind.value}.yaml"
 
 

@@ -184,7 +184,6 @@ out/
 *.tar.gz
 *.tgz
 *.spec
-!/packaging/lora_factory.spec
 
 # LoRA projects, source images and generated pipeline state
 /Project/

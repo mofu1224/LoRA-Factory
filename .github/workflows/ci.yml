@@ -65,10 +65,29 @@ jobs:
       - name: Build source and wheel distributions
         run: uv build
 
+  source-launcher:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prepare a clean checkout with the launcher
+        shell: cmd
+        run: LoRA-Factory.cmd --setup
+
+      - name: Import the GUI toolkit from the prepared environment
+        shell: cmd
+        run: .venv\Scripts\python.exe -c "from PySide6 import QtWidgets; import lora_factory.app"
+
+      - name: Run the command line through the launcher
+        shell: cmd
+        run: LoRA-Factory.cmd fake-e2e --preset character --image-count 8 --json
+
   ci-gate:
     name: CI Gate
     if: always()
-    needs: [windows-quality]
+    needs: [windows-quality, source-launcher]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

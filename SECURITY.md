@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Security fixes are provided for the latest published release and the current `main` branch.
+LoRA Factory is distributed as source from the `main` branch; security fixes are provided there. Update with `git pull`.
 
 ## Reporting a vulnerability
 

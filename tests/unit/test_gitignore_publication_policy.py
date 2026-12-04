@@ -59,6 +59,11 @@ def _is_ignored(path: str) -> bool:
         "models/private.safetensors",
         "logs/training.log",
         "docs/execplans/local-validation.md",
+        ".venv/Scripts/pythonw.exe",
+        "tools/uv/uv.exe",
+        "tools/uv/toolchain.json",
+        "python/cpython-3.12-windows-x86_64-none/python.exe",
+        "cache/uv/archive-v0/package.whl",
     ],
 )
 def test_private_publication_artifacts_are_ignored(path: str) -> None:
@@ -73,7 +78,8 @@ def test_private_publication_artifacts_are_ignored(path: str) -> None:
         "backend-manifest.json",
         "runtime-lock.txt",
         "uv.lock",
-        "packaging/lora_factory.spec",
+        "LoRA-Factory.cmd",
+        "scripts/launch.ps1",
         "presets/character.yaml",
         "src/lora_factory/core/context.py",
         "src/lora_factory/assets/model.index",

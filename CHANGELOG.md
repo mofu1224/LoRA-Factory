@@ -6,7 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Removed
+
+- ビルド済みWindows版（PyInstallerのexe・ZIP）とGitHub Releaseの配布をやめました。ビルド用のspec・`build_windows.ps1`・Release用workflow・VC++ランタイム導入スクリプトを削除しました。
+
 ### Added
+
+- `LoRA-Factory.cmd`を追加しました。クローンしたフォルダーでダブルクリックすると、初回だけ固定版の`uv`（SHA-256を検証）、Python 3.12、`uv.lock`どおりの依存パッケージをフォルダー内へ導入し、GUIを起動します。`--setup`・`--gui`・`--console`と、コマンドライン版への引数の受け渡しに対応します。
 
 - `Quick start`画面を追加しました。ベースモデルのプリセット（Illustrious-XL v0.1/v2.0、NoobAI-XL ε/v-pred、Animagine XL 4.0、SDXL 1.0、Anima Base v1.0）を選び、画像をドロップすると、5秒のカウントダウン後に学習を自動開始します。プリセットはcommit・サイズ・SHA-256を固定してアプリフォルダー内`models\`へ取得し、中断後は続きから再開します。
 - AIの接続先をCLI経由（Codex、Claude Code、Antigravity `agy`）とAPI経由（OpenAI、Anthropic、Google Gemini、OpenRouter、任意のOpenAI互換API）、ローカル（Ollama、LM Studio）、なしから選べます。CLIはそのPCにインストールされている場合だけ選べ、選んだ接続先で使えるModelとEffortを自動で取得して選べます（一覧取得は利用枠を消費しません）。APIキーは環境変数か、Windows DPAPIで暗号化した保存先から読みます。設定画面から接続テストができます。
