@@ -31,12 +31,6 @@ _RUNTIME_CODEX_DISABLED_FEATURES: tuple[str, ...] = (
     "shell_tool",
 )
 
-_RUNTIME_CODEX_DISABLED_MCP_SERVERS: tuple[str, ...] = (
-    "blender",
-    "node_repl",
-    "unityMCP",
-)
-
 
 @dataclass(frozen=True, slots=True)
 class CodexProcessResult:
@@ -77,6 +71,8 @@ def build_codex_arguments(
     call: ScratchCall,
     prompt: str,
     profile: CodexRuntimeProfile | None = None,
+    model: str = "",
+    effort: str = "",
 ) -> list[str]:
     """Build an argv-only, read-only structured invocation.
 
@@ -87,7 +83,8 @@ def build_codex_arguments(
 
     executable = profile.executable if profile is not None else executable
     image_arguments = [item for path in call.image_paths for item in ("--image", str(path))]
-    configured_servers = set(_RUNTIME_CODEX_DISABLED_MCP_SERVERS)
+    # Only servers present in the user's config (see runtime._dedupe_mcp_servers).
+    configured_servers: set[str] = set()
     if profile is not None:
         configured_servers.update(profile.configured_mcp_servers)
     arguments = [executable, "exec", *image_arguments]
@@ -110,6 +107,11 @@ def build_codex_arguments(
         arguments.append("--ephemeral")
     if _profile_supports(profile, "--sandbox"):
         arguments.extend(("--sandbox", "read-only"))
+    if model and _profile_supports(profile, "--model"):
+        arguments.extend(("--model", model))
+    if effort and _profile_supports(profile, "--config"):
+        # Validated as a plain token by AssistantSettings; TOML string syntax.
+        arguments.extend(("--config", f'model_reasoning_effort="{effort}"'))
     if _profile_supports(profile, "--json"):
         arguments.append("--json")
     if _profile_supports(profile, "--output-schema"):

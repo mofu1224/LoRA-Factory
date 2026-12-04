@@ -6,10 +6,14 @@ import re
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from lora_factory.config.validation import validate_trigger_word_collision
+from lora_factory.model.families import ComponentRole, ModelFamily, PredictionType
+
+TrainingResolution = Literal[512, 640, 768, 896, 1024]
 
 GPU_UUID_PATTERN = re.compile(r"^GPU-[0-9a-fA-F-]{8,}$")
 WINDOWS_FORBIDDEN = set('<>:"/\\|?*')
@@ -125,8 +129,45 @@ class ProjectDraft(FrozenModel):
         )
 
 
+_RETIRED_COMPONENT_KEYS = frozenset({"clip_l", "clip_g", "t5xxl", "ae", "gemma2"})
+
+
+class ModelComponents(FrozenModel):
+    """Companion files for Anima, whose checkpoint omits the text encoder and VAE."""
+
+    qwen3: Path | None = None
+    vae: Path | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def drop_retired_empty_roles(cls, value: Any) -> Any:
+        """Accept project files written when SD3/FLUX/Lumina roles still existed.
+
+        Empty retired roles are dropped; a filled one belongs to a family that is no
+        longer supported and stays a validation error.
+        """
+
+        if not isinstance(value, dict):
+            return value
+        retired = {key: item for key, item in value.items() if key in _RETIRED_COMPONENT_KEYS}
+        filled = sorted(key for key, item in retired.items() if item not in (None, ""))
+        if filled:
+            raise ValueError(
+                f"Component {filled[0]!r} belongs to a base-model family that is no longer "
+                "supported (SDXL and Anima only)"
+            )
+        return {key: item for key, item in value.items() if key not in _RETIRED_COMPONENT_KEYS}
+
+    def get(self, role: ComponentRole) -> Path | None:
+        value: Path | None = getattr(self, role.value)
+        return value
+
+    def provided(self) -> dict[ComponentRole, Path]:
+        return {role: path for role in ComponentRole if (path := self.get(role)) is not None}
+
+
 class AdvancedOverrides(FrozenModel):
-    resolution: Literal[768, 896, 1024] | None = None
+    resolution: TrainingResolution | None = None
     network_dim: Annotated[int | None, Field(ge=4, le=256)] = None
     network_alpha: Annotated[int | None, Field(ge=1, le=256)] = None
     batch_size: Annotated[int | None, Field(ge=1, le=32)] = None
@@ -157,6 +198,9 @@ class ProjectConfig(FrozenModel):
     trigger_word_mode: TriggerWordMode = TriggerWordMode.CODEX_SUGGEST
     advanced: AdvancedOverrides = Field(default_factory=AdvancedOverrides)
     locked_fields: frozenset[str] = Field(default_factory=frozenset)
+    model_family: ModelFamily | None = None
+    prediction_type: PredictionType | None = None
+    model_components: ModelComponents = Field(default_factory=ModelComponents)
 
     @field_validator("project_id")
     @classmethod
@@ -177,6 +221,13 @@ class ProjectConfig(FrozenModel):
             max_length=128,
             component_kind="filename",
         )
+
+    @field_validator("prediction_type")
+    @classmethod
+    def validate_prediction_override(cls, value: PredictionType | None) -> PredictionType | None:
+        if value is PredictionType.FLOW:
+            raise ValueError("Flow matching is implied by the model family and cannot be forced")
+        return value
 
     @field_validator("trigger_token")
     @classmethod
@@ -241,7 +292,7 @@ class GpuCapability(FrozenModel):
 
 
 class TrainingPlan(FrozenModel):
-    resolution: Literal[768, 896, 1024]
+    resolution: TrainingResolution
     enable_bucket: bool = True
     bucket_no_upscale: bool = True
     random_crop: bool = False
@@ -273,6 +324,90 @@ class TrainingPlan(FrozenModel):
     training_gpu_uuid: str
     estimated_disk_mb: Annotated[int, Field(ge=1)]
     provenance: dict[str, str] = Field(default_factory=dict)
+    model_family: ModelFamily = ModelFamily.SDXL
+    v_parameterization: bool = False
+    zero_terminal_snr: bool = False
+    train_text_encoder: bool = True
+    blocks_to_swap: Annotated[int, Field(ge=0, le=60)] = 0
+    fp8_base: bool = False
+    cache_latents_to_disk: bool = False
+    cache_text_encoder_outputs_to_disk: bool = False
+    max_data_loader_workers: Annotated[int, Field(ge=0, le=16)] = 0
+
+
+class AssistantProvider(StrEnum):
+    """Service that reviews captions, plans and checkpoints (all advisory)."""
+
+    CODEX_CLI = "codex_cli"
+    CLAUDE_CLI = "claude_cli"
+    ANTIGRAVITY_CLI = "antigravity_cli"
+    OPENAI = "openai"
+    ANTHROPIC = "anthropic"
+    GEMINI = "gemini"
+    OPENROUTER = "openrouter"
+    OLLAMA = "ollama"
+    LM_STUDIO = "lm_studio"
+    OPENAI_COMPATIBLE = "openai_compatible"
+    NONE = "none"
+
+
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_CLI_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}$")
+
+
+class AssistantSettings(FrozenModel):
+    """Non-secret AI provider selection; API keys never live in this model."""
+
+    provider: AssistantProvider = AssistantProvider.CODEX_CLI
+    model: Annotated[str, Field(max_length=200)] = ""
+    effort: Annotated[str, Field(max_length=32)] = ""
+    base_url: Annotated[str, Field(max_length=500)] = ""
+    api_key_env: Annotated[str, Field(max_length=64)] = ""
+    executable: Annotated[str, Field(max_length=500)] = ""
+    send_images: bool = True
+
+    @field_validator("model", "effort", "base_url", "api_key_env", "executable")
+    @classmethod
+    def strip_text(cls, value: str) -> str:
+        if any(ord(char) < 32 for char in value):
+            raise ValueError("Assistant settings cannot contain control characters")
+        return value.strip()
+
+    @field_validator("model", "effort")
+    @classmethod
+    def validate_cli_token(cls, value: str) -> str:
+        # Model IDs and effort levels are passed to CLIs as single arguments.
+        if value and not _CLI_TOKEN.match(value):
+            raise ValueError("Model and effort may only contain letters, digits and . _ - : / @")
+        return value
+
+    @field_validator("executable")
+    @classmethod
+    def validate_executable(cls, value: str) -> str:
+        if value and not value.lower().endswith(".exe") and "." in Path(value).name:
+            raise ValueError("A custom CLI path must point to an executable (.exe) file")
+        return value
+
+    @field_validator("api_key_env")
+    @classmethod
+    def validate_env_name(cls, value: str) -> str:
+        if value and not _ENV_NAME.match(value):
+            raise ValueError("API key variable must be a plain environment variable name")
+        return value
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        if not value:
+            return value
+        parts = urlsplit(value)
+        if parts.scheme not in {"https", "http"} or not parts.hostname:
+            raise ValueError("Base URL must be an http(s) URL")
+        if parts.username or parts.password:
+            raise ValueError("Base URL must not embed credentials")
+        if parts.scheme == "http" and parts.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("Plain http is allowed only for a local server (localhost)")
+        return value.rstrip("/")
 
 
 class AppSettings(BaseModel):
@@ -290,6 +425,52 @@ class AppSettings(BaseModel):
     codex_startup_timeout_seconds: Annotated[int, Field(ge=5, le=600)] = 45
     codex_idle_timeout_seconds: Annotated[int, Field(ge=10, le=1200)] = 120
     codex_retry_backoff_seconds: Annotated[float, Field(ge=0, le=30)] = 1.0
+    ui_theme: Literal["light", "dark"] = "light"
+    assistant: AssistantSettings = Field(default_factory=AssistantSettings)
+    quick_start_preset: Annotated[str, Field(max_length=80)] = ""
+    quick_start_gpu_uuid: Annotated[str, Field(max_length=80)] = ""
+
+
+class QuickStartRequest(FrozenModel):
+    """Everything the one-click flow needs; the rest is planned automatically."""
+
+    preset_id: Annotated[str, Field(min_length=1, max_length=80)]
+    training_preset: PresetKind = PresetKind.CHARACTER
+    input_paths: tuple[Path, ...]
+    gpu_uuid: str
+    lora_name: str = ""
+    trigger_token: str = ""
+    quality_mode: bool = False
+    backend_mode: BackendMode = BackendMode.REAL
+
+    @field_validator("input_paths")
+    @classmethod
+    def validate_inputs(cls, value: tuple[Path, ...]) -> tuple[Path, ...]:
+        if not value:
+            raise ValueError("Add at least one image file or folder")
+        return value
+
+    @field_validator("gpu_uuid")
+    @classmethod
+    def validate_gpu(cls, value: str) -> str:
+        if not GPU_UUID_PATTERN.match(value):
+            raise ValueError("Choose a compatible NVIDIA GPU")
+        return value
+
+    @field_validator("lora_name")
+    @classmethod
+    def validate_optional_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        return _validate_windows_path_component(
+            value, label="LoRA name", max_length=80, component_kind="filename"
+        )
+
+    @field_validator("trigger_token")
+    @classmethod
+    def validate_optional_trigger(cls, value: str) -> str:
+        return validate_trigger_word(value, allow_empty=True)
 
 
 class ResolvedConfig(FrozenModel):

@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from PySide6.QtCore import QObject, Signal, Slot
 
-from lora_factory.config.models import ProjectConfig
+from lora_factory.config.models import ProjectConfig, QuickStartRequest
 from lora_factory.core.cancellation import CancelledError
 from lora_factory.core.exceptions import PipelineError
 from lora_factory.gui.contracts import ApplicationController, as_mapping
@@ -24,21 +24,28 @@ class PipelineWorker(QObject):
     def __init__(
         self,
         controller: ApplicationController,
-        mode: Literal["run", "resume"],
+        mode: Literal["run", "resume", "quick_start"],
         *,
         config: ProjectConfig | None = None,
         project_id: str = "",
+        quick_start: QuickStartRequest | None = None,
     ) -> None:
         super().__init__()
         self._controller = controller
         self._mode = mode
         self._config = config
         self._project_id = project_id
+        self._quick_start = quick_start
 
     @Slot()
     def run(self) -> None:
         try:
-            if self._mode == "run":
+            if self._mode == "quick_start":
+                method = getattr(self._controller, "quick_start", None)
+                if self._quick_start is None or not callable(method):
+                    raise RuntimeError("Quick Start is not available in this application build")
+                result = method(self._quick_start, self._emit_event)
+            elif self._mode == "run":
                 if self._config is None:
                     raise RuntimeError("Pipeline worker was started without a project config")
                 result = self._controller.run_pipeline(self._config, self._emit_event)

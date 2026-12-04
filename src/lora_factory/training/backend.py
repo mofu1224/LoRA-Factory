@@ -8,7 +8,7 @@ from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from lora_factory.config.models import TrainingPlan
+from lora_factory.config.models import ModelComponents, TrainingPlan
 from lora_factory.core.cancellation import CancellationToken
 
 
@@ -24,6 +24,7 @@ class TrainingRequest(BaseModel):
     plan: TrainingPlan
     seed: int = 42
     resume_state: Path | None = None
+    model_components: ModelComponents = Field(default_factory=ModelComponents)
 
 
 class CheckpointArtifact(BaseModel):

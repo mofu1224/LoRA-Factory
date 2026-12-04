@@ -6,7 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+
+- `Quick start`画面を追加しました。ベースモデルのプリセット（Illustrious-XL v0.1/v2.0、NoobAI-XL ε/v-pred、Animagine XL 4.0、SDXL 1.0、Anima Base v1.0）を選び、画像をドロップすると、5秒のカウントダウン後に学習を自動開始します。プリセットはcommit・サイズ・SHA-256を固定してアプリフォルダー内`models\`へ取得し、中断後は続きから再開します。
+- AIの接続先をCLI経由（Codex、Claude Code、Antigravity `agy`）とAPI経由（OpenAI、Anthropic、Google Gemini、OpenRouter、任意のOpenAI互換API）、ローカル（Ollama、LM Studio）、なしから選べます。CLIはそのPCにインストールされている場合だけ選べ、選んだ接続先で使えるModelとEffortを自動で取得して選べます（一覧取得は利用枠を消費しません）。APIキーは環境変数か、Windows DPAPIで暗号化した保存先から読みます。設定画面から接続テストができます。
+- 対象のベースモデルをSDXL（Illustrious系・NoobAI ε/v-pred・Animagine）とAnimaに絞り、tensor構成から自動判定して学習します。v-predictionは`--v_parameterization --zero_terminal_snr`で学習します。SD 1.x/2.x、SD3、FLUX.1、Chroma、Luminaは系統名と理由を示して拒否します。
+- GUIを再構築しました。上部の工程ナビ、プロジェクト絞り込み、ライト／ダークテーマ（保存・失敗時の巻き戻しあり）、モデル判定欄と付属ファイル指定を備えます。
+
 ### Changed
+
+- SDXLの評価画像をcheckpointごとに1プロセスでまとめて生成し、base modelの再読み込みを減らしました。
+- 学習用画像をhard linkで用意し、latentとtext encoder出力をdiskへcacheします。Animaは空きVRAMに応じてblock swapを自動で使います。
+
+### Fixed
+
+- Animagine XLの系譜表示に「Anima」が誤って付く問題を修正しました。
+- プリセットの取得が途中で切れたとき、取得済みの部分を消さずに次回続きから再開します。HTTP 401/403では`HF_TOKEN`の設定を案内します。
+- AIの接続先がHTTP 429や5xxを返したときは待ってから再試行し、404などは再試行せずにサービスの説明文（キーらしい文字列は伏せる）を表示します。画像送信を切った場合はAI必須の設定でもローカル規則で続行します。
+- Quick startでサブフォルダーの画像も取り込み、Windowsで使えないフォルダー名でも開始できるようにし、完了後は画像一覧を空にして次の学習に混ざらないようにしました。
+- ダークテーマでモデルカードのリンクが読みにくい問題、ドロップ枠内の背景帯、最小ウィンドウ高さで設定画面が切れる問題を修正しました。AI設定の保存後はSetupの確認項目を更新します。
+- バックグラウンド処理（コピー、昇格、Repair、承認保存など）の完了処理とスレッド終了処理が作業スレッド側で実行され、まれにGUIが異常終了する問題を修正しました。
+- Codex CLIの設定にない名前のMCPサーバー（`blender`など）を無効化する指定を渡していたため、Codexが設定を読み込めず（invalid transport）必ず失敗する問題を修正しました。実在するMCPサーバーだけを無効化し、利用者の設定でCodexが動かない場合（未対応モデルの指定など）はその設定を使わずに再試行します。失敗時はCodexが示した理由を表示します。
+- 設定画面のModelで「Default (provider setting)」を選んでも保存値が空にならないことがある問題と、接続先「なし」で接続テストを押せる問題を修正しました。
+- サムネイルを表示サイズで読み込み、ベースモデルのSHA-256を同じファイルについて再計算しません。起動時のSetup確認とGPU検出をbackgroundで行います。
 
 - 設定と学習環境をアプリフォルダー内に保存し、移動後はSetupの`Repair`から環境を再構築できます。
 - 画像読み込みにPillow 13を使用します。既存の学習環境を上書きせず、新しい互換プロファイルをSetupから導入します。

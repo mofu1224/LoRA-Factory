@@ -114,6 +114,7 @@ class SdScriptsTrainingBackend:
             selected_gpu_uuids=self.selected_gpu_uuids,
             seed=request.seed,
             resume_state=request.resume_state,
+            components=request.model_components,
         )
         stdout_path = logs_root / "training.stdout.log"
         stderr_path = logs_root / "training.stderr.log"

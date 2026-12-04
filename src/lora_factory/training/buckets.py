@@ -10,7 +10,7 @@ def assigned_no_upscale_bucket(
     width: int,
     height: int,
     *,
-    max_resolution: Literal[768, 896, 1024],
+    max_resolution: Literal[512, 640, 768, 896, 1024],
     resolution_step: int = 64,
 ) -> tuple[int, int] | None:
     """Mirror sd-scripts v0.11.1 ``BucketManager.select_bucket`` for display.
@@ -76,7 +76,7 @@ def format_assigned_bucket(
     width: int,
     height: int,
     *,
-    max_resolution: Literal[768, 896, 1024],
+    max_resolution: Literal[512, 640, 768, 896, 1024],
 ) -> str:
     bucket = assigned_no_upscale_bucket(
         width,

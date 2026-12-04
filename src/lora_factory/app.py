@@ -33,12 +33,19 @@ def create_default_controller() -> ApplicationController:
         )
 
 
-def create_window(controller: ApplicationController | None = None) -> MainWindow:
+def create_window(
+    controller: ApplicationController | None = None,
+    *,
+    background_startup: bool = False,
+) -> MainWindow:
     """Construct a window with an injectable controller for tests and packaging."""
 
     from lora_factory.gui.main_window import MainWindow
 
-    return MainWindow(controller or create_default_controller())
+    return MainWindow(
+        controller or create_default_controller(),
+        background_startup=background_startup,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -50,7 +57,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     application = QApplication.instance() or QApplication(arguments)
     application.setApplicationName("LoRA Factory")
     application.setOrganizationName("LoRA Factory")
-    window = create_window()
+    # Show the window first; setup and GPU probes run on a worker thread.
+    window = create_window(background_startup=True)
     window.show()
     return application.exec()
 

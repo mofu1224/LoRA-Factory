@@ -33,6 +33,17 @@ from lora_factory.application.refinement_review import (
     refinement_fingerprint,
 )
 from lora_factory.application.setup_status import build_setup_checks
+from lora_factory.assistant.cli_gateway import CliRunner
+from lora_factory.assistant.credentials import CredentialStore
+from lora_factory.assistant.discovery import CommandRunner, HttpGetter, discover_models
+from lora_factory.assistant.factory import (
+    ReviewGateway,
+    assistant_status,
+    build_review_gateway,
+    resolve_api_key,
+)
+from lora_factory.assistant.http_gateway import Transport as AssistantTransport
+from lora_factory.assistant.providers import PROVIDER_SPECS, find_cli, provider_spec
 from lora_factory.caption.audit import audit_captions, has_semantic_tag
 from lora_factory.caption.managed_wd14 import ManagedWD14Tagger
 from lora_factory.caption.refinement import (
@@ -58,7 +69,11 @@ from lora_factory.caption.tagger import (
 from lora_factory.caption.writer import CaptionWriter
 from lora_factory.codex.allowlist import validate_recovery_changes
 from lora_factory.codex.fallback import deterministic_fallback
-from lora_factory.codex.gateway import CodexCallCancelled, CodexCallError, CodexGateway
+from lora_factory.codex.gateway import (  # CodexGateway stays importable from this module.
+    CodexCallCancelled,
+    CodexCallError,
+    CodexGateway,  # noqa: F401
+)
 from lora_factory.codex.image_attachment import (
     DEFAULT_CODEX_IMAGE_PROFILE,
     PreparedCodexImage,
@@ -69,7 +84,10 @@ from lora_factory.codex.runtime import CodexRuntimeAdapter
 from lora_factory.codex.schemas import CodexTaskType, DatasetRefinementResponse
 from lora_factory.config.loader import dump_yaml_mapping, load_yaml_mapping
 from lora_factory.config.models import (
+    AdvancedOverrides,
     AppSettings,
+    AssistantProvider,
+    AssistantSettings,
     BackendMode,
     CodexRefinementMode,
     DatasetStatistics,
@@ -79,6 +97,7 @@ from lora_factory.config.models import (
     PresetKind,
     ProjectConfig,
     ProjectDraft,
+    QuickStartRequest,
     TrainingPlan,
     TriggerWordMode,
     validate_trigger_word,
@@ -123,7 +142,21 @@ from lora_factory.gpu.discovery import bind_gpu_for_child, discover_nvidia_gpus
 from lora_factory.gpu.execution import lease_selected_gpu
 from lora_factory.gpu.models import GpuBinding, GpuDevice, GpuTaskKind
 from lora_factory.gpu.scheduler import SelectedGpuScheduler
-from lora_factory.model.inspector import inspect_sdxl_safetensors
+from lora_factory.model.catalog import (
+    BASE_MODEL_PRESETS,
+    DEFAULT_PRESET_ID,
+    GROUP_LABELS,
+    BaseModelPreset,
+    preset_by_id,
+)
+from lora_factory.model.downloads import DownloadProgress, ModelStore
+from lora_factory.model.families import (
+    COMPONENT_LABELS,
+    SUPPORTED_SCOPE_TEXT,
+    ModelFamily,
+    family_spec,
+)
+from lora_factory.model.inspector import ModelInspectionError, inspect_base_model
 from lora_factory.packaging.destinations import copy_without_overwrite
 from lora_factory.packaging.finalizer import (
     CheckpointCandidate,
@@ -140,7 +173,7 @@ from lora_factory.runtime.doctor import inspect_runtime
 from lora_factory.runtime.installer import ManagedRuntimeInstaller
 from lora_factory.runtime.manager import RuntimeManager
 from lora_factory.runtime.validation_record import RuntimeValidationRecord, ValidationStatus
-from lora_factory.sampling.backend import SamplerBackend, SampleRequest
+from lora_factory.sampling.backend import SamplerBackend, SampleRequest, SampleResult
 from lora_factory.sampling.fake_backend import FakeSampler
 from lora_factory.sampling.grid import render_grid
 from lora_factory.sampling.prompts import BenchmarkPrompt, load_benchmark_prompts
@@ -163,7 +196,14 @@ from lora_factory.training.dataset_toml import (
     write_dataset_configs,
 )
 from lora_factory.training.fake_backend import FakeTrainingBackend
-from lora_factory.training.planner import plan_training, plan_validation_split
+from lora_factory.training.planner import (
+    ModelSelection,
+    TrainingPlanningError,
+    missing_components,
+    plan_training,
+    plan_validation_split,
+    select_model,
+)
 from lora_factory.training.profiles import load_preset_profile
 from lora_factory.training.recovery import RecoveryDecision, next_recovery
 from lora_factory.training.resume import prepare_training_attempt, training_request_fingerprint
@@ -312,14 +352,33 @@ def _safe_output_directory(root: Path, name: str) -> Path:
 
 
 def _training_vram_estimate_mb(plan: TrainingPlan) -> int:
-    """Return a conservative scheduler reservation for one SDXL training process."""
+    """Return a conservative scheduler reservation for one training process."""
 
     return estimate_training_vram_mb(
         resolution=plan.resolution,
         batch_size=plan.batch_size,
         network_dim=plan.network_dim,
         precision=plan.precision,
+        model_family=plan.model_family,
+        blocks_to_swap=plan.blocks_to_swap,
+        fp8_base=plan.fp8_base,
     )
+
+
+def _link_or_copy(source: Path, destination: Path) -> None:
+    """Materialize a read-only training input without duplicating its bytes.
+
+    Training and validation folders only read the derived working PNGs, so a
+    hard link is equivalent to a copy while saving disk space and I/O; copying
+    remains the fallback for filesystems or volumes that cannot link.
+    """
+
+    if destination.exists():
+        destination.unlink()
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copy2(source, destination)
 
 
 _RESUMABLE_RUN_STATUSES = frozenset(
@@ -374,7 +433,17 @@ def _preferred_run(session: Any, *, project_id: str | None = None) -> RunRow | N
 class LoRAFactoryController:
     """Synchronous headless controller; the Qt layer invokes it in a worker thread."""
 
-    def __init__(self, settings: AppSettings | None = None) -> None:
+    def __init__(
+        self,
+        settings: AppSettings | None = None,
+        *,
+        model_store: ModelStore | None = None,
+        model_presets: Sequence[BaseModelPreset] | None = None,
+        assistant_transport: AssistantTransport | None = None,
+        assistant_cli_runner: CliRunner | None = None,
+        assistant_command_runner: CommandRunner | None = None,
+        assistant_http_get: HttpGetter | None = None,
+    ) -> None:
         configure_process_environment()
         self.settings = settings or default_app_settings()
         self.settings.projects_root.mkdir(parents=True, exist_ok=True)
@@ -388,16 +457,278 @@ class LoRAFactoryController:
         self._codex_runtime = CodexRuntimeAdapter(probe=True)
         self._cancellation: CancellationToken | None = None
         self._destinations = tuple(self.settings.destinations)
+        app_root = application_root()
+        self.model_store = model_store or ModelStore(app_paths.models_root_in(app_root))
+        self._presets = tuple(model_presets or BASE_MODEL_PRESETS)
+        self._secrets = CredentialStore(app_paths.secrets_root_in(app_root))
+        self._assistant_transport = assistant_transport
+        self._assistant_cli_runner = assistant_cli_runner
+        self._assistant_command_runner = assistant_command_runner
+        self._assistant_http_get = assistant_http_get
 
     def discover_gpus(self) -> Sequence[GpuDevice]:
         return discover_nvidia_gpus()
 
     def setup_checks(self) -> Sequence[Mapping[str, Any]]:
-        return build_setup_checks(
-            settings=self.settings,
-            runtime=self.runtime,
-            destinations=self._destinations,
+        checks = list(
+            build_setup_checks(
+                settings=self.settings,
+                runtime=self.runtime,
+                destinations=self._destinations,
+            )
         )
+        if self.settings.assistant.provider is not AssistantProvider.CODEX_CLI:
+            # The Codex CLI checks only matter when Codex is the selected provider.
+            checks = [
+                check
+                for check in checks
+                if str(check.get("name", "")) not in {"Runtime Codex", "Codex Authentication"}
+            ]
+            status = assistant_status(self.settings.assistant, self._secrets.root)
+            checks.append(
+                {
+                    "name": "AI Assistant",
+                    "status": "ok" if status.ready else "error",
+                    "detail": f"{status.label}: {status.detail}",
+                    "repairable": False,
+                    "required": self.settings.codex_required,
+                }
+            )
+        return tuple(checks)
+
+    # AI assistant -------------------------------------------------------------------------
+
+    def _review_gateway(self) -> ReviewGateway:
+        return build_review_gateway(
+            self.settings,
+            codex_runtime=self._codex_runtime,
+            secrets_root=self._secrets.root,
+            transport=self._assistant_transport,
+            cli_runner=self._assistant_cli_runner,
+        )
+
+    def assistant_providers(self) -> Sequence[Mapping[str, Any]]:
+        """Every provider, with ``installed`` telling whether a CLI exists on this PC."""
+
+        configured_executable = self.settings.assistant.executable
+        values: list[dict[str, Any]] = []
+        for spec in PROVIDER_SPECS.values():
+            executable = (
+                find_cli(
+                    spec,
+                    configured_executable
+                    if spec.provider is self.settings.assistant.provider
+                    else "",
+                )
+                if spec.is_cli
+                else None
+            )
+            values.append(
+                {
+                    "provider": spec.provider.value,
+                    "label": spec.label,
+                    "route": spec.route.value,
+                    "is_cli": spec.is_cli,
+                    "installed": executable is not None or not spec.is_cli,
+                    "install_hint": spec.install_hint,
+                    "default_base_url": spec.default_base_url,
+                    "default_key_env": spec.default_key_env,
+                    "default_model": spec.default_model,
+                    "model_hint": spec.model_hint,
+                    "requires_key": spec.requires_key,
+                    "remote": spec.remote,
+                    "key_saved": self._secrets.available() and self._secrets.has_key(spec.provider),
+                }
+            )
+        return tuple(values)
+
+    def assistant_models(self, values: Mapping[str, Any]) -> Mapping[str, Any]:
+        """List models and effort levels for the provider being edited (not yet saved)."""
+
+        assistant = AssistantSettings.model_validate(dict(values))
+        return discover_models(
+            assistant,
+            api_key=resolve_api_key(assistant, self._secrets),
+            run=self._assistant_command_runner,
+            get=self._assistant_http_get,
+        ).as_dict()
+
+    def assistant_state(self) -> Mapping[str, Any]:
+        status = assistant_status(self.settings.assistant, self._secrets.root)
+        return {
+            **self.settings.assistant.model_dump(mode="json"),
+            "label": status.label,
+            "ready": status.ready,
+            "detail": status.detail,
+            "remote": status.remote,
+            "key_store_available": self._secrets.available(),
+        }
+
+    def save_assistant_settings(self, values: Mapping[str, Any]) -> Mapping[str, Any]:
+        assistant = AssistantSettings.model_validate(dict(values))
+        self._save_settings({"assistant": assistant.model_dump(mode="json")})
+        return self.assistant_state()
+
+    def save_assistant_key(self, provider: str, secret: str) -> Mapping[str, Any]:
+        self._secrets.save(AssistantProvider(provider), secret)
+        return self.assistant_state()
+
+    def delete_assistant_key(self, provider: str) -> Mapping[str, Any]:
+        self._secrets.delete(AssistantProvider(provider))
+        return self.assistant_state()
+
+    def test_assistant(self) -> Mapping[str, Any]:
+        """Send one tiny schema-bound request to the selected provider."""
+
+        spec = provider_spec(self.settings.assistant.provider)
+        result = self._review_gateway().review(
+            CodexTaskType.DATASET_REVIEW,
+            {
+                "connection_test": True,
+                "accepted_count": 12,
+                "rejected_count": 0,
+                "warnings": [],
+            },
+            allow_fallback=False,
+        )
+        return {
+            "provider": spec.provider.value,
+            "label": spec.label,
+            "ok": not result.audit.fallback_used,
+            "warning": result.warning or "",
+            "duration_seconds": round(result.audit.duration_seconds, 2),
+        }
+
+    # Base-model presets and Quick Start ---------------------------------------------------
+
+    def model_presets(self) -> Sequence[Mapping[str, Any]]:
+        return tuple(
+            {
+                "preset_id": preset.preset_id,
+                "label": preset.label,
+                "group": preset.group.value,
+                "group_label": GROUP_LABELS[preset.group],
+                "family": preset.family.value,
+                "prediction": preset.prediction.value,
+                "summary": preset.summary,
+                "license_name": preset.license_name,
+                "model_card_url": preset.model_card_url,
+                "download_bytes": preset.download_bytes,
+                "missing_bytes": self.model_store.missing_bytes(preset),
+                "recommended": preset.recommended,
+                "default": preset.preset_id
+                == (self.settings.quick_start_preset or DEFAULT_PRESET_ID),
+            }
+            for preset in self._presets
+        )
+
+    def _unique_project_name(self, requested: str, request: QuickStartRequest) -> str:
+        if requested:
+            base = requested
+        else:
+            first = request.input_paths[0]
+            stem = (first if first.is_dir() else first.parent).name
+            cleaned = "".join(
+                char if char.isalnum() or char in " _-" else "_" for char in stem
+            ).strip(" ._")
+            base = cleaned[:60] or "LoRA"
+        try:
+            base = ProjectDraft(project_id=base, lora_name=base).lora_name
+        except ValueError:
+            if requested:
+                raise
+            base = "LoRA"  # e.g. a folder named CON or one ending in a dot
+        candidate = base
+        counter = 2
+        while self.projects.layout_for(candidate).root.exists():
+            candidate = f"{base}_{counter}"
+            counter += 1
+        return ProjectDraft(project_id=candidate, lora_name=candidate).lora_name
+
+    def quick_start(self, request: QuickStartRequest, emit: EventCallback) -> Mapping[str, Any]:
+        """Download the preset if needed, build the project, and run the pipeline."""
+
+        preset = preset_by_id(request.preset_id, self._presets)
+        for source in request.input_paths:
+            source.resolve(strict=True)
+        token = CancellationToken()
+        self._cancellation = token
+        last_percent = -1
+
+        def report(progress: DownloadProgress) -> None:
+            nonlocal last_percent
+            percent = int(progress.fraction * 100)
+            if percent == last_percent:
+                return
+            last_percent = percent
+            emit(
+                {
+                    "event_type": "model_download",
+                    "stage": "model_download",
+                    "message": (
+                        f"Downloading {preset.label}: {progress.file_name} "
+                        f"({progress.overall_done / 1024**3:.2f} / "
+                        f"{progress.overall_total / 1024**3:.2f} GiB)"
+                    ),
+                    "overall_progress": 0.0,
+                    "stage_progress": progress.fraction,
+                    "details": {
+                        "file_index": progress.file_index,
+                        "file_count": progress.file_count,
+                    },
+                }
+            )
+
+        if not self.model_store.is_ready(preset):
+            emit(
+                {
+                    "event_type": "model_download",
+                    "stage": "model_download",
+                    "message": f"Preparing {preset.label} "
+                    f"({self.model_store.missing_bytes(preset) / 1024**3:.1f} GiB to download)",
+                    "overall_progress": 0.0,
+                    "stage_progress": 0.0,
+                    "details": {},
+                }
+            )
+        resolved = self.model_store.ensure(preset, progress=report, cancellation=token)
+        name = self._unique_project_name(request.lora_name, request)
+        config = ProjectConfig(
+            project_id=name,
+            lora_name=name,
+            preset=request.training_preset,
+            trigger_token=request.trigger_token,
+            trigger_word_mode=TriggerWordMode.CODEX_SUGGEST,
+            base_model=resolved.base_model,
+            input_paths=request.input_paths,
+            selected_gpu_uuids=(request.gpu_uuid,),
+            output_root=self.projects.layout_for(name).output_model,
+            backend_mode=request.backend_mode,
+            quality_mode=request.quality_mode,
+            # A dropped folder means "every image in it", subfolders included.
+            advanced=AdvancedOverrides(recursive_import=True),
+            model_family=preset.family,
+            prediction_type=(preset.prediction if preset.family is ModelFamily.SDXL else None),
+            model_components=resolved.components,
+        )
+        self._save_settings(
+            {"quick_start_preset": preset.preset_id, "quick_start_gpu_uuid": request.gpu_uuid}
+        )
+        emit(
+            {
+                "event_type": "quick_start_project",
+                "stage": "model_download",
+                "message": f"Created project {name} with {preset.label}",
+                "overall_progress": 0.0,
+                "details": {"project_id": name, "preset_id": preset.preset_id},
+            }
+        )
+        return self.run_pipeline(config, emit)
+
+    def _save_settings(self, updates: Mapping[str, Any]) -> None:
+        updated = AppSettings.model_validate({**self.settings.model_dump(), **updates})
+        write_json_atomic(_settings_path(), updated.model_dump(mode="json"))
+        self.settings = updated
 
     def recent_projects(self) -> Sequence[Mapping[str, Any]]:
         values: list[dict[str, Any]] = []
@@ -522,6 +853,13 @@ class LoRAFactoryController:
             _settings_path(),
             self.settings.model_dump(mode="json"),
         )
+
+    def save_ui_theme(self, theme: str) -> None:
+        """Persist the GUI theme in the portable settings file."""
+
+        updated = AppSettings.model_validate({**self.settings.model_dump(), "ui_theme": theme})
+        write_json_atomic(_settings_path(), updated.model_dump(mode="json"))
+        self.settings = updated
 
     def repair_setup(self, check_name: str) -> None:
         if check_name != "Managed Training Runtime":
@@ -2821,6 +3159,7 @@ class LoRAFactoryController:
             profile,
             has_class_token=caption_info["class_token"] is not None,
             available_optimizers=("AdamW8bit", "AdamW"),
+            model=self._model_selection(context),
         )
         for review_item in review_items:
             review_item["bucket"] = format_assigned_bucket(
@@ -2892,6 +3231,24 @@ class LoRAFactoryController:
             raise ValueError("Run snapshot dataset_overrides must contain an object")
         return {str(key): dict(value) for key, value in payload.items() if isinstance(value, dict)}
 
+    @staticmethod
+    def _model_selection(context: PipelineContext) -> ModelSelection:
+        """Resolve the base-model family from a header-only read (no full-file hash).
+
+        The preflight stage remains the hard gate; an unreadable model here keeps
+        the historical SDXL planning default unless the project names a family.
+        """
+
+        try:
+            inspection = inspect_base_model(context.config.base_model, compute_hash=False)
+        except (ModelInspectionError, OSError):
+            if context.config.model_family is None:
+                return ModelSelection()
+            return select_model(context.config, None)
+        if inspection.family is None and context.config.model_family is None:
+            return ModelSelection()
+        return select_model(context.config, inspection)
+
     def _gpu_capabilities(
         self, selected: Sequence[str], *, fake: bool
     ) -> tuple[GpuCapability, ...]:
@@ -2956,6 +3313,9 @@ class LoRAFactoryController:
             precision=preliminary_plan.precision,
             candidate_batch_sizes=candidates,
             work_directory=work_directory,
+            model_family=preliminary_plan.model_family,
+            blocks_to_swap=preliminary_plan.blocks_to_swap,
+            fp8_base=preliminary_plan.fp8_base,
         )
         lease_record: dict[str, Any] | None = None
         if context.config.backend_mode is BackendMode.FAKE:
@@ -3022,6 +3382,7 @@ class LoRAFactoryController:
             context.config.selected_gpu_uuids,
             fake=context.config.backend_mode is BackendMode.FAKE,
         )
+        model_selection = self._model_selection(context)
         preliminary_plan = plan_training(
             context.config,
             statistics,
@@ -3029,6 +3390,7 @@ class LoRAFactoryController:
             profile,
             has_class_token=caption_info["class_token"] is not None,
             available_optimizers=("AdamW8bit", "AdamW"),
+            model=model_selection,
         )
         if int(review_output.get("bucket_resolution", 0)) != preliminary_plan.resolution:
             raise RuntimeError("Dataset Review bucket resolution differs from Planning")
@@ -3045,6 +3407,7 @@ class LoRAFactoryController:
             has_class_token=caption_info["class_token"] is not None,
             available_optimizers=("AdamW8bit", "AdamW"),
             batch_probe_result=batch_probe_result,
+            model=model_selection,
         )
         train_dir = context.layout.dataset / "training"
         validation_dir = context.layout.validation
@@ -3062,11 +3425,11 @@ class LoRAFactoryController:
             source = context.layout.working / f"{asset_id}.png"
             destination = target_dir / source.name
             if not destination.exists():
-                shutil.copy2(source, destination)
+                _link_or_copy(source, destination)
             caption_path = destination.with_suffix(".txt")
             caption_path.write_text(str(captions[asset_id]).strip() + "\n", encoding="utf-8")
             combined_image = all_dir / source.name
-            shutil.copy2(source, combined_image)
+            _link_or_copy(source, combined_image)
             combined_image.with_suffix(".txt").write_text(
                 str(captions[asset_id]).strip() + "\n", encoding="utf-8"
             )
@@ -3126,14 +3489,7 @@ class LoRAFactoryController:
         if task is CodexTaskType.DATASET_REFINEMENT and allow_fallback is None:
             fallback = False
         try:
-            result = CodexGateway(
-                self.settings.codex_runtime_root,
-                timeout_seconds=self.settings.codex_timeout_seconds,
-                startup_timeout_seconds=self.settings.codex_startup_timeout_seconds,
-                idle_timeout_seconds=self.settings.codex_idle_timeout_seconds,
-                retry_backoff_seconds=self.settings.codex_retry_backoff_seconds,
-                runtime=self._codex_runtime,
-            ).review(
+            result = self._review_gateway().review(
                 task,
                 payload,
                 images=images,
@@ -3270,17 +3626,28 @@ class LoRAFactoryController:
         }
 
     def _preflight_stage(self, context: PipelineContext) -> dict[str, Any]:
-        inspection = inspect_sdxl_safetensors(context.config.base_model)
-        if not inspection.is_sdxl:
-            raise ValueError("The selected base model is not structurally SDXL compatible")
+        inspection = inspect_base_model(context.config.base_model)
+        if not inspection.supported:
+            raise ValueError(
+                f"The selected base model is not a supported {SUPPORTED_SCOPE_TEXT} checkpoint: "
+                + "; ".join(inspection.warnings)
+            )
+        try:
+            selection = select_model(context.config, inspection)
+        except TrainingPlanningError as exc:
+            raise ValueError(str(exc)) from exc
+        missing = missing_components(context.config, selection, inspection)
+        if missing:
+            labels = ", ".join(COMPONENT_LABELS[role] for role in missing)
+            raise ValueError(f"{selection.spec.label} training also needs: {labels}")
+        plan = TrainingPlan.model_validate(_stage_output(context, PipelineStage.PLANNING)["plan"])
+        if plan.model_family is not selection.family:
+            raise RuntimeError("Planning used another base-model family than the preflight check")
         validation: dict[str, Any] | None = None
         if context.config.backend_mode is BackendMode.REAL:
             if not self.runtime.installed() or not self.runtime.source_matches_manifest():
                 raise RuntimeError("Managed training runtime is absent or its source pin differs")
             context.cancellation.raise_if_cancelled()
-            plan = TrainingPlan.model_validate(
-                _stage_output(context, PipelineStage.PLANNING)["plan"]
-            )
             devices = discover_nvidia_gpus()
             binding = bind_gpu_for_child(
                 plan.training_gpu_uuid,
@@ -3291,6 +3658,7 @@ class LoRAFactoryController:
                 python_executable=self.runtime.layout.python,
                 binding=binding,
                 sd_scripts_root=self.runtime.layout.sd_scripts,
+                sd_scripts_module=family_spec(plan.model_family).doctor_module,
             )
             record = RuntimeValidationRecord.from_doctor_report(
                 str(self.runtime.manifest["profile_id"]), report
@@ -3550,6 +3918,7 @@ class LoRAFactoryController:
                         plan=plan,
                         seed=42,
                         resume_state=attempt.resume_state,
+                        model_components=context.config.model_components,
                     )
                     ApplicationArtifactStore(
                         Database(context.layout.database)
@@ -3722,6 +4091,10 @@ class LoRAFactoryController:
             binding=binding,
             precision=plan.precision,
             cancellation=context.cancellation,
+            model_family=plan.model_family,
+            v_parameterization=plan.v_parameterization,
+            zero_terminal_snr=plan.zero_terminal_snr,
+            components=context.config.model_components,
         )
 
     @contextmanager
@@ -3761,51 +4134,71 @@ class LoRAFactoryController:
         total: int,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
-        for checkpoint in checkpoint_subset:
-            for weight in weights:
-                for seed in seeds:
-                    for prompt in prompt_subset:
-                        if len(results) >= self.settings.max_sample_images_per_pass:
-                            return results
-                        context.cancellation.raise_if_cancelled()
-                        request = SampleRequest(
-                            checkpoint_id=str(checkpoint["checkpoint_id"]),
-                            checkpoint_path=Path(str(checkpoint["path"])),
-                            base_model_path=context.config.base_model,
-                            prompt_id=prompt.id,
-                            prompt=prompt.prompt.replace("{trigger}", context.config.trigger_token),
-                            negative_prompt=prompt.negative_prompt,
-                            seed=seed,
-                            weight=weight,
-                            width=512 if context.config.backend_mode is BackendMode.FAKE else 768,
-                            height=512 if context.config.backend_mode is BackendMode.FAKE else 768,
-                            steps=8 if context.config.backend_mode is BackendMode.FAKE else 24,
-                        )
-                        result = sampler.sample(request, output)
-                        results.append(result.model_dump(mode="json"))
-                        completed = len(results)
-                        context.events.publish(
-                            PipelineEvent(
-                                event_type="sampling_progress",
-                                stage=(
-                                    PipelineStage.SCREENING.value
-                                    if pass_number == 1
-                                    else PipelineStage.WEIGHT_SWEEP.value
-                                    if pass_number == 2
-                                    else PipelineStage.MULTI_SEED_VALIDATION.value
-                                ),
-                                message=f"Generated sample {completed}/{total}",
-                                progress=completed / total,
-                                details=progress_details(
-                                    context,
-                                    interval_seconds=self.settings.telemetry_interval_seconds,
-                                    current_task="SAMPLING",
-                                    images_current=completed,
-                                    images_total=total,
-                                    active_gpu_uuid=sampling_gpu_uuid,
-                                ),
-                            )
-                        )
+        fake = context.config.backend_mode is BackendMode.FAKE
+        plan = TrainingPlan.model_validate(_stage_output(context, PipelineStage.TRAINING)["plan"])
+        spec = family_spec(plan.model_family)
+        size = 512 if fake else 768
+        requests = [
+            SampleRequest(
+                checkpoint_id=str(checkpoint["checkpoint_id"]),
+                checkpoint_path=Path(str(checkpoint["path"])),
+                base_model_path=context.config.base_model,
+                prompt_id=prompt.id,
+                prompt=prompt.prompt.replace("{trigger}", context.config.trigger_token),
+                negative_prompt=prompt.negative_prompt,
+                seed=seed,
+                weight=weight,
+                width=size,
+                height=size,
+                steps=8 if fake else spec.sample_steps,
+                cfg_scale=5.0 if fake else spec.sample_cfg,
+            )
+            for checkpoint in checkpoint_subset
+            for weight in weights
+            for seed in seeds
+            for prompt in prompt_subset
+        ][: self.settings.max_sample_images_per_pass]
+        stage = (
+            PipelineStage.SCREENING.value
+            if pass_number == 1
+            else PipelineStage.WEIGHT_SWEEP.value
+            if pass_number == 2
+            else PipelineStage.MULTI_SEED_VALIDATION.value
+        )
+
+        def record(result: SampleResult) -> None:
+            results.append(result.model_dump(mode="json"))
+            completed = len(results)
+            context.events.publish(
+                PipelineEvent(
+                    event_type="sampling_progress",
+                    stage=stage,
+                    message=f"Generated sample {completed}/{total}",
+                    progress=completed / total,
+                    details=progress_details(
+                        context,
+                        interval_seconds=self.settings.telemetry_interval_seconds,
+                        current_task="SAMPLING",
+                        images_current=completed,
+                        images_total=total,
+                        active_gpu_uuid=sampling_gpu_uuid,
+                    ),
+                )
+            )
+
+        sample_many = getattr(sampler, "sample_many", None)
+        # One sampler process per LoRA checkpoint keeps the base model loaded across
+        # every weight, seed, and prompt for that checkpoint.
+        for checkpoint_id in dict.fromkeys(request.checkpoint_id for request in requests):
+            context.cancellation.raise_if_cancelled()
+            group = [request for request in requests if request.checkpoint_id == checkpoint_id]
+            if callable(sample_many):
+                sample_many(group, output, record)
+            else:
+                for request in group:
+                    context.cancellation.raise_if_cancelled()
+                    record(sampler.sample(request, output))
+        context.cancellation.raise_if_cancelled()
         return results
 
     def _sampling_stage(self, context: PipelineContext, *, pass_number: int) -> dict[str, Any]:

@@ -51,7 +51,6 @@ _REQUIRED_CLI_FLAGS = frozenset(
         "--sandbox",
     }
 )
-_RUNTIME_MCP_SERVERS = ("blender", "node_repl", "unityMCP")
 
 
 class CodexEnvironmentKind(StrEnum):
@@ -128,7 +127,14 @@ def _path_is_file(path: Path) -> bool:
 
 
 def _dedupe_mcp_servers(names: Mapping[str, object] | None) -> tuple[str, ...]:
-    values: set[str] = set(_RUNTIME_MCP_SERVERS)
+    """Names of MCP servers that really exist in the user's Codex config.
+
+    Only existing servers may be disabled: ``--config mcp_servers.<name>.enabled=false``
+    for an absent name creates a server entry without a transport, and Codex then
+    refuses to load its configuration at all ("invalid transport").
+    """
+
+    values: set[str] = set()
     if names is not None:
         values.update(name for name in names if _MCP_NAME_PATTERN.fullmatch(name))
     return tuple(sorted(values, key=str.casefold))
@@ -347,9 +353,9 @@ class CodexRuntimeAdapter:
             warnings=tuple(warnings),
         )
         profiles: list[CodexRuntimeProfile] = [primary]
-        if kind in (CodexEnvironmentKind.ROUTER, CodexEnvironmentKind.UNKNOWN) and primary.supports(
-            "--ignore-user-config"
-        ):
+        # Every environment gets the isolated fallback: a user config that this Codex
+        # version cannot load (or a Router that fails) must not disable the review.
+        if primary.supports("--ignore-user-config"):
             profiles.append(
                 CodexRuntimeProfile(
                     executable=resolved,
@@ -359,7 +365,9 @@ class CodexRuntimeAdapter:
                     config_path=None,
                     ignore_user_config=True,
                     capabilities_known=capabilities_known,
-                    warnings=("Router profile failed; retrying with isolated user configuration",),
+                    warnings=(
+                        "Configured profile failed; retrying without the user configuration",
+                    ),
                 )
             )
         result = tuple(profile for profile in profiles if profile.usable)

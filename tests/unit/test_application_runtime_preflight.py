@@ -23,6 +23,7 @@ from lora_factory.core.context import PipelineContext
 from lora_factory.core.events import EventBus
 from lora_factory.core.stage import PipelineStage
 from lora_factory.gpu.models import GpuBinding, GpuDevice
+from lora_factory.model.families import ModelFamily
 from lora_factory.project.layout import ProjectLayout
 from lora_factory.runtime.compatibility_matrix import CompatibilityDecision
 from lora_factory.runtime.doctor import ProbeResult, RuntimeDoctorReport
@@ -116,6 +117,19 @@ def _plan() -> TrainingPlan:
         validation_enabled=False,
         training_gpu_uuid=GPU_UUID,
         estimated_disk_mb=1024,
+    )
+
+
+def _sdxl_inspection(_path: Path, **_kwargs: object) -> SimpleNamespace:
+    return SimpleNamespace(
+        supported=True,
+        is_sdxl=True,
+        family=ModelFamily.SDXL,
+        v_prediction=False,
+        zero_terminal_snr=False,
+        embedded_components=(),
+        warnings=(),
+        model_dump=lambda **_kwargs: {"is_sdxl": True, "sha256": "0" * 64},
     )
 
 
@@ -234,11 +248,8 @@ def test_real_preflight_probes_exact_planned_gpu_and_blocks_not_ready(
     monkeypatch.setattr(controller.runtime, "installed", lambda: True)
     monkeypatch.setattr(controller.runtime, "source_matches_manifest", lambda: True)
     monkeypatch.setattr(
-        "lora_factory.application.service.inspect_sdxl_safetensors",
-        lambda _path: SimpleNamespace(
-            is_sdxl=True,
-            model_dump=lambda **_kwargs: {"is_sdxl": True, "sha256": "0" * 64},
-        ),
+        "lora_factory.application.service.inspect_base_model",
+        _sdxl_inspection,
     )
     monkeypatch.setattr(
         "lora_factory.application.service.discover_nvidia_gpus",
@@ -268,11 +279,8 @@ def test_fake_preflight_never_discovers_or_probes_nvidia(
     controller = LoRAFactoryController(_settings(tmp_path))
     context = _context(tmp_path, mode=BackendMode.FAKE)
     monkeypatch.setattr(
-        "lora_factory.application.service.inspect_sdxl_safetensors",
-        lambda _path: SimpleNamespace(
-            is_sdxl=True,
-            model_dump=lambda **_kwargs: {"is_sdxl": True, "sha256": "0" * 64},
-        ),
+        "lora_factory.application.service.inspect_base_model",
+        _sdxl_inspection,
     )
 
     def unexpected_call(*_args: object, **_kwargs: object) -> None:

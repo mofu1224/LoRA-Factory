@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "lora-factory"
 version = "0.3"
-description = "Native Windows application for safe, reproducible SDXL LoRA creation"
+description = "Native Windows application for safe, reproducible illustration LoRA creation"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "LoRA Factory contributors" }]

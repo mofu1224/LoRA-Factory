@@ -774,7 +774,7 @@ def test_new_project_defaults_to_user_value_or_codex_trigger_policy(qtbot: Any) 
     qtbot.addWidget(editor)
 
     assert editor.trigger_word_mode.currentData() == TriggerWordMode.CODEX_SUGGEST
-    assert "otherwise let Codex choose" in editor.trigger_word_mode.currentText()
+    assert "otherwise let the AI assistant choose" in editor.trigger_word_mode.currentText()
     assert "Optional" in editor.trigger_token.placeholderText()
 
     editor.trigger_word_mode.setCurrentIndex(

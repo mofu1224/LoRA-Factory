@@ -40,8 +40,9 @@ class ProgressView(QWidget):
         super().__init__(parent)
         self.project_id = ""
         layout = QVBoxLayout(self)
-        title = QLabel("Pipeline Progress")
-        title.setStyleSheet("font-size: 22px; font-weight: 600;")
+        layout.setContentsMargins(0, 0, 0, 0)
+        title = QLabel("Training Progress")
+        title.setProperty("role", "title")
         layout.addWidget(title)
         self.status = QLabel("Waiting to start")
         self.status.setObjectName("progressStatus")
@@ -75,7 +76,7 @@ class ProgressView(QWidget):
         layout.addLayout(form)
 
         gpu_title = QLabel("Selected GPU tasks and telemetry")
-        gpu_title.setStyleSheet("font-weight: 600;")
+        gpu_title.setProperty("role", "section")
         layout.addWidget(gpu_title)
         self.gpu_table = QTableWidget(0, 5)
         self.gpu_table.setObjectName("gpuProgress")

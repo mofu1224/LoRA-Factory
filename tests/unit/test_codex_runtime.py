@@ -82,6 +82,32 @@ def test_malformed_config_is_unknown_and_still_has_isolated_fallback(
     assert profiles[1].ignore_user_config is True
 
 
+def test_direct_config_disables_only_its_own_servers_and_keeps_isolated_fallback(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    environment = _environment(tmp_path)
+    (Path(environment["CODEX_HOME"]) / "config.toml").write_text(
+        'model = "unsupported-model"\n\n[mcp_servers.blender-mcp]\ncommand = "x"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "lora_factory.codex.runtime.shutil.which",
+        lambda _name, **_kwargs: "C:/tools/codex.exe",
+    )
+
+    profiles = CodexRuntimeAdapter(source_environment=environment).profiles(
+        version_hint="codex-cli 1.0"
+    )
+
+    assert profiles[0].environment is CodexEnvironmentKind.DIRECT
+    # Never invent names such as "blender": an absent server breaks config loading.
+    assert profiles[0].configured_mcp_servers == ("blender-mcp",)
+    # A user config Codex cannot run with (e.g. an unsupported model) still has a way out.
+    assert len(profiles) == 2
+    assert profiles[1].ignore_user_config is True
+
+
 def test_executable_resolver_uses_standard_windows_install_location(tmp_path: Path) -> None:
     environment = _environment(tmp_path)
     executable = (

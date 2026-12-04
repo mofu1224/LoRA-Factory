@@ -8,8 +8,10 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from lora_factory.config.models import TrainingResolution
 from lora_factory.core.cancellation import CancellationToken, CancelledError
 from lora_factory.gpu.models import GpuBinding
+from lora_factory.model.families import ModelFamily, family_spec
 from lora_factory.training.process_manager import ProcessManager
 
 
@@ -23,13 +25,16 @@ class BatchProbeRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     gpu_uuid: str
-    resolution: Literal[768, 896, 1024]
+    resolution: TrainingResolution
     network_dim: Annotated[int, Field(ge=1, le=512)]
     precision: Literal["bf16", "fp16", "fp32"]
     candidate_batch_sizes: tuple[Annotated[int, Field(ge=1, le=32)], ...]
     work_directory: Path
     safety_margin_mb: Annotated[int, Field(ge=256, le=8192)] = 1024
     bounded_allocation_mb: Annotated[int, Field(ge=8, le=128)] = 32
+    model_family: ModelFamily = ModelFamily.SDXL
+    blocks_to_swap: Annotated[int, Field(ge=0, le=60)] = 0
+    fp8_base: bool = False
 
     @model_validator(mode="after")
     def validate_candidates(self) -> BatchProbeRequest:
@@ -83,20 +88,37 @@ class BatchProbeResult(BaseModel):
 
 def estimate_training_vram_mb(
     *,
-    resolution: Literal[768, 896, 1024],
+    resolution: TrainingResolution,
     batch_size: int,
     network_dim: int,
     precision: Literal["bf16", "fp16", "fp32"],
+    model_family: ModelFamily = ModelFamily.SDXL,
+    blocks_to_swap: int = 0,
+    fp8_base: bool = False,
 ) -> int:
     """Conservative reservation model shared by probe and GPU lease scheduling."""
 
     if batch_size < 1 or network_dim < 1:
         raise ValueError("Batch size and network dimension must be positive")
-    base_by_resolution = {768: 6144, 896: 8192, 1024: 10240}
+    if blocks_to_swap < 0:
+        raise ValueError("blocks_to_swap must be non-negative")
     batch_overhead = (batch_size - 1) * 1536
     rank_overhead = max(0, network_dim - 32) * 8
     precision_overhead = 2048 if precision == "fp32" else 0
-    return base_by_resolution[resolution] + batch_overhead + rank_overhead + precision_overhead
+    if model_family is ModelFamily.SDXL:
+        base_by_resolution = {512: 4096, 640: 5120, 768: 6144, 896: 8192, 1024: 10240}
+        base = base_by_resolution[resolution]
+    else:
+        spec = family_spec(model_family)
+        pixel_scale = (resolution * resolution) / (1024 * 1024)
+        activation = round(spec.base_vram_mb * 0.35 * pixel_scale)
+        weights = spec.base_vram_mb - round(spec.base_vram_mb * 0.35)
+        if fp8_base:
+            weights //= 2
+        # Each swapped block moves a slice of the weights to system RAM.
+        weights = max(weights // 4, weights - blocks_to_swap * 256)
+        base = max(spec.minimum_free_vram_mb // 2, weights + activation)
+    return base + batch_overhead + rank_overhead + precision_overhead
 
 
 def descending_batch_candidates(maximum: int) -> tuple[int, ...]:
@@ -126,6 +148,9 @@ def _attempts(
             batch_size=batch_size,
             network_dim=request.network_dim,
             precision=request.precision,
+            model_family=request.model_family,
+            blocks_to_swap=request.blocks_to_swap,
+            fp8_base=request.fp8_base,
         )
         succeeded = observed_free_vram_mb >= required + request.safety_margin_mb
         attempts.append(
