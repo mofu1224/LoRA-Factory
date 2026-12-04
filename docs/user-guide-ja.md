@@ -20,6 +20,8 @@ source checkoutから起動する場合だけ、初回にPowerShellで次を実�
 
 開発中のerrorを確認したい場合は`.\scripts\run_dev.ps1 -Console`を使います。
 
+画面上部に作業の順番（1 Setup → 2 Project → 3 Dataset → 4 Training → 5 Result）とSettings、テーマ切替ボタンが並びます。テーマ切替はクリックまたはEnter／Spaceで操作でき、選んだライト／ダークは`data\settings.json`に保存されて次回起動時も使われます。保存に失敗した場合は元のテーマへ戻して通知します。左側のProjects欄では、All／Running／Done／Resumeで一覧を絞り込めます。起動直後のSetup確認とGPU検出はbackgroundで行うため、ウィンドウはすぐに表示されます。
+
 ## 2. Setup
 
 Setup画面でPython 3.12、アプリが`tools\`へ導入するuvとGit、任意のCodex CLIの認証、NVIDIA driver/NVML/GPU、managed training runtime、PyTorch、ONNX CUDA、sd-scripts、任意の出力先を確認します。Real Backendを初めて使う場合は「Managed Training Runtime」の`Repair`を押してください。runtimeのinstallと選択可能GPU上のdeep probeはbackgroundで実行され、GUIは固まりません。runtimeにはPyTorch、ONNX Runtime、pin済みsd-scripts、WD14 modelが入り、15 GiB以上の空き容量を見込んでください。managed runtimeはアプリフォルダー内`runtime\`に導入されます。
@@ -38,7 +40,12 @@ Project Editorで以下を指定します。
 2. Preset: 人物・characterの同一性を学ぶ場合はCharacter、絵柄を学ぶ場合はStyle。
 3. Caption / Tag refinement: 安全なCodex提案を自動適用する`AUTO`か、学習前に全画像の差分を確認する`REVIEW`かを選びます。Runtime Codex refinementを実行すると、採用された全画像のmetadataを除いた最大辺2048 pxの縮小コピーが、最大8枚ずつOpenAIへ送られます。Rawや元画像、元ファイル名、プロジェクトpathは送られず、一時JPEGは各呼び出し後に削除されます。AUTOでは各batchを上限付きで再試行し、timeout・未インストール・不正な構造化応答を検証済みの元caption/tagへ戻して自動継続します。安全な提案だけを採用し、他は元captionへ戻します。明示的REVIEW、意味tagを満たせない入力、画像を安全に準備できない入力だけがTraining前に確認待ちまたは復旧可能な停止になります。Dataset以外のCodex reviewは既存のフォールバック方針を維持します。画像入力の`--image`は[Codex CLI reference](https://developers.openai.com/codex/cli/reference/)を参照してください。
 4. Trigger Word: 任意です。入力した値はユーザー指定として保持し、空欄ならRuntime Codexの検証済み候補を先頭から採用します。候補が得られないAUTOでは安定したローカルトークンを自動生成するため、手入力待ちになりません。`1girl`など一般的なDanbooru tagと衝突する値は使用できません。確定値は全captionの先頭、sampling、metadata、成果物へ同じ値で反映されます。
-5. Base Model: SDXL / Illustrious互換`.safetensors`。headerを安全に検査します。
+5. Base Model: 学習の土台にする`.safetensors`。headerだけを読み、tensor構成からモデル系統を自動判定します（hash計算は学習直前のpreflightで1回だけ行い、同じfileは再計算しません）。対応する系統と主なモデルは次のとおりです。
+   - SDXL: Illustrious-XL、NoobAI-XL（ε・v-prediction）、Pony Diffusion V6 XL、Animagine XL
+   - SD 1.x: アニメ系SD 1.5 checkpoint（clip skip 2で学習）
+   - FLUX.1 / Chroma、Stable Diffusion 3 / 3.5、Lumina Image 2.0（Neta Lumina、NetaYume Lumina）、Anima
+
+   NoobAI-XL v-predなどのv-prediction modelは、`v_pred` tensorやmetadataから判定し、`--v_parameterization --zero_terminal_snr`で学習します。判定できない場合は「Prediction」で明示できます。FLUX.1はCLIP-L・T5-XXL・ae、ChromaはT5-XXL・ae、LuminaはGemma 2・ae、AnimaはQwen3・Qwen-Image VAEを別fileで指定します。SD3はcheckpointにtext encoderが含まれていれば追加指定は不要です。必要な付属fileが欠けているとCreate LoRAの前に表示されます。「Model family」は通常Autoのままにします。手動指定はtensor構成と一致する場合（FLUX.1とChromaの切替を含む）だけ受け付けます。
 6. Images / Folders: fileを複数選択するかfolderを選択。日本語、空白、Unicodeの名前を扱えます。
 7. GPU Pool: 使用を許可するGPU UUIDだけをcheck。選択していないGPUは使いません。
 8. Output: 完成folderの親directory。
@@ -73,7 +80,7 @@ Characterは最低8枚、Styleは最低16枚のaccepted画像が必要です。�
 
 ## 6. Training、cancel、resume
 
-Start後はstage、epoch/step、loss、GPU、checkpoint、sample progressを表示します。Cancelは現在の処理へ安全に通知し、完成済みartifactとresume stateを残します。Recent Projectsから中断projectを選びResumeできます。
+Start後はstage、epoch/step、loss、GPU、checkpoint、sample progressを表示します。学習用画像はworking copyへのhard linkで用意し（作れないdriveではcopy）、latentとtext encoder出力はdiskへcacheするため、RAM使用量を抑えつつ再開時も再計算を省きます。SD 1.x・SDXLの比較画像はcheckpointごとに1回だけbase modelを読み込み、weight・seed・promptの全組み合わせをまとめて生成します。Cancelは現在の処理へ安全に通知し、完成済みartifactとresume stateを残します。Recent Projectsから中断projectを選びResumeできます。
 
 外部processを強制終了した場合も、次回起動時にRUNNING stateをrecoverableとして扱います。optimizer stateがないweight-only restartは同じresumeではなく別attemptです。disk不足で停止した場合は空き容量を確保してから同じprojectをResumeすると、保存済みstateとattempt履歴を保持したまま再開します。
 
@@ -98,7 +105,8 @@ SettingsへA1111、Forge、ComfyUIのrootまたはLoRA folderを登録するとC
 ## 8. 困ったとき
 
 - Setupが赤い: `.\scripts\run_dev.ps1 -Console`で起動し、表示された具体的なcheckを確認します。
-- modelが拒否される: SDXLのUNetと2つ目のtext encoderを含むsafetensorsか確認します。CLIでは`uv run lora-factory inspect-model <path>`で診断できます。
+- modelが拒否される: Project Editorの「Detected」欄で判定結果を確認します。SD 2.x系と未知の構成は対象外です。CLIでは`uv run lora-factory inspect-model <path>`で系統・prediction・警告を診断できます。
+- VRAMが足りない: FLUX.1・SD3・Lumina・Animaでは空きVRAMに応じてtransformer blockのCPU退避（`--blocks_to_swap`）とfp8 base（対応系統のみ）を自動で使います。FLUX.1は空き約7.5 GiB未満だと開始前に停止します。
 - GPUが見つからない: NVIDIA driverと`nvidia-smi`を確認し、再起動後にSetupを再実行します。
 - runtimeがNOT READY: Setupの「Managed Training Runtime」で`Repair`を押し、PyTorch/ONNX/sd-scripts各行の具体的な結果を確認します。開発者向けの同等診断は`uv run lora-factory doctor --deep --strict`です。
 - disk不足: project outputとmanaged runtimeを合わせ、十分な空き容量があるdriveを選びます。

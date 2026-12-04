@@ -5,7 +5,18 @@ type: 利用ガイド
 # LoRA Factory
 
 LoRA Factory は、Windows 11 向けのGUIツールです。  
-手元の画像から **SDXL / Illustrious 互換のLoRA** を作成する流れを一元化します。
+手元の画像から、イラスト用途の主要ベースモデル向けLoRAを作成する流れを一元化します。
+
+| 系統 | 主なベースモデル |
+| --- | --- |
+| SDXL | Illustrious-XL、NoobAI-XL（ε / v-prediction）、Pony Diffusion V6 XL、Animagine XL |
+| SD 1.x | アニメ系SD 1.5 checkpoint |
+| FLUX.1 / Chroma | FLUX.1 dev系、Chroma1 |
+| Stable Diffusion 3 / 3.5 | SD 3.5 Large / Medium |
+| Lumina Image 2.0 | Neta Lumina、NetaYume Lumina |
+| Anima | Anima |
+
+系統はcheckpointのtensor構成から自動判定し、固定版sd-scripts（v0.11.1）の対応する学習スクリプトで学習します。
 
 - 画像取り込み
 - 検査・前処理
@@ -32,7 +43,7 @@ PyTorch、sd-scripts、WD14、CLIPはアプリ本体に同梱せず、初回Setu
 - 学習に使えるNVIDIA GPUと最新のNVIDIAドライバー
 - 画像を保存するドライブの空き容量
 - Managed Training Runtime用に約15 GiB以上の空き容量
-- SDXL / Illustrious互換の`.safetensors`ベースモデル
+- 上表のいずれかの系統の`.safetensors`ベースモデル（FLUX.1・Chroma・Lumina・Animaは、text encoderやVAEの付属`.safetensors`も必要）
 - 学習対象の画像（Characterは8枚以上、Styleは16枚以上を推奨）
 - 初回Setupで固定版ツールとランタイムを取得するためのインターネット接続
 - ベースモデル・画像・生成物を利用する権利と各モデルのライセンス確認
@@ -81,7 +92,7 @@ Setupでは、アプリ内Python 3.12、アプリが`tools\`へ導入するuvと
 1. `LoRA Name`: 完成する`.safetensors`の名前を入力して`Add Project`を押します。
 2. `Preset`: 人物の同一性は`Character`、絵柄は`Style`を選びます。
 3. `Trigger Word`: 任意です。入力した固有トークンはそのまま使用し、空欄でもAUTOではCodex候補または安定したローカルトークンを自動設定します。
-4. `Base Model`: SDXL / Illustrious互換の`.safetensors`を指定します。
+4. `Base Model`: ベースモデルの`.safetensors`を指定します。「Detected」欄に判定した系統・prediction（ε / v-prediction / flow）・注意事項が表示されます。付属ファイルが必要な系統では、その入力欄だけが表示されます。
 5. `Images / Folders`: 学習画像を複数選択するか、画像フォルダーを指定します。
 6. `GPU Pool`: 使用を許可するGPU UUIDだけを選択します。選択していないGPUは使用されません。
 7. `Output`: 完成したLoRAを保存する親フォルダーを指定します。
@@ -125,7 +136,8 @@ SettingsでAUTOMATIC1111、Forge、ComfyUIのrootまたはLoRAフォルダーを
 - アプリフォルダーを移動・改名した: 設定や管理ランタイムの絶対パスが変わるため、Setupで`Managed Training Runtime`の`Repair`を実行します。ダウンロード済みのsd-scriptsとモデルは再利用され、Python環境だけが現在の場所に合わせて再構築されます。
 - GPUが見つからない: NVIDIAドライバーを更新し、`nvidia-smi`が成功することを確認してからアプリを再起動します。
 - `Application Services`やDLLエラー: まずWindowsを再起動します。解消しない場合のみ、同梱の`install_vcredist.cmd`を任意で実行します。
-- ベースモデルが拒否される: SDXL / Illustrious互換の`.safetensors`であることと、モデルのライセンスを確認します。
+- ベースモデルが拒否される: 「Detected」欄または`lora-factory inspect-model`で系統を確認します。SD 2.x系と未知の構成は対象外です。付属ファイルの不足とモデルのライセンスも確認してください。
+- VRAMが足りない: FLUX.1・SD3・Lumina・Animaは、空きVRAMに応じてblock swapとfp8 base（対応系統のみ）を自動で使います。それでも足りない場合は開始前に必要量を表示して停止します。
 - ディスク不足: Managed Training Runtimeとプロジェクト出力先を別ドライブへ移すか、十分な空き容量を確保します。
 
 詳しい画面仕様、Datasetルール、cancel/resume、診断方法は[日本語ユーザーガイド](./docs/user-guide-ja.md)を参照してください。
