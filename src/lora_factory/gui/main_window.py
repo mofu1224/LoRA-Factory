@@ -7,6 +7,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -27,82 +28,134 @@ from lora_factory.gui.progress_view import ProgressView
 from lora_factory.gui.project_editor import ProjectEditor
 from lora_factory.gui.settings_view import SettingsView
 from lora_factory.gui.setup_view import SetupView
+from lora_factory.gui.theme import ThemeName, ThemeToggleButton, apply_theme, normalize_theme
 from lora_factory.gui.workers import ApplicationActionWorker, PipelineWorker
+
+_RUNNING_STATUSES = frozenset({"active", "running", "awaiting_review"})
+_COMPLETED_STATUSES = frozenset({"completed", "ready"})
+_FAILED_STATUSES = frozenset({"failed", "failed_recoverable", "failed_fatal", "cancelled"})
 
 
 class MainWindow(QMainWindow):
-    """Route GUI actions exclusively through an injected application controller."""
+    """Route GUI actions exclusively through an injected application controller.
+
+    Layout: a top bar with the workflow steps (Setup → Project → Dataset →
+    Training → Result), Settings, and the theme toggle; a project rail with
+    status filters; and the page stack.  ``background_startup`` moves the
+    first setup/GPU probes off the GUI thread so the window paints at once.
+    """
 
     pipeline_started = Signal(str)
     pipeline_completed = Signal(object)
     pipeline_failed = Signal(str)
+    startup_finished = Signal()
 
-    def __init__(self, controller: ApplicationController, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        controller: ApplicationController,
+        parent: QWidget | None = None,
+        *,
+        background_startup: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.controller = controller
         self._thread: QThread | None = None
         self._worker: PipelineWorker | None = None
         self._action_thread: QThread | None = None
         self._action_worker: ApplicationActionWorker | None = None
+        self._startup_thread: QThread | None = None
+        self._startup_worker: ApplicationActionWorker | None = None
         self._active_config: ProjectConfig | None = None
         self._pending_refinement_project_id = ""
         self._recent_values: list[dict[str, Any]] = []
         self.setWindowTitle("LoRA Factory")
-        self.resize(1240, 820)
-        self.setMinimumSize(960, 640)
+        self.resize(1320, 860)
+        self.setMinimumSize(980, 640)
 
         root = QWidget()
-        root_layout = QHBoxLayout(root)
+        root.setObjectName("appRoot")
+        root_layout = QVBoxLayout(root)
         root_layout.setContentsMargins(0, 0, 0, 0)
-        sidebar = QFrame()
-        sidebar.setObjectName("sidebar")
-        sidebar.setMinimumWidth(220)
-        sidebar.setMaximumWidth(300)
-        sidebar.setStyleSheet(
-            "QFrame#sidebar { background: #182230; color: white; }"
-            "QFrame#sidebar QPushButton { text-align: left; padding: 8px; color: white; "
-            "border: 0; } QFrame#sidebar QPushButton:hover { background: #344054; }"
-            "QFrame#sidebar QLabel { color: white; }"
-        )
-        side_layout = QVBoxLayout(sidebar)
+        root_layout.setSpacing(0)
+
+        top_bar = QFrame()
+        top_bar.setObjectName("topBar")
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(16, 6, 12, 0)
+        top_layout.setSpacing(4)
         brand = QLabel("LoRA Factory")
-        brand.setStyleSheet("font-size: 21px; font-weight: 650; padding: 10px 4px;")
-        side_layout.addWidget(brand)
-        self.new_project_button = self._nav_button("New Project", "navNewProject")
-        self.recent_button = self._nav_button("Recent Projects", "navRecent")
-        self.running_button = self._nav_button("Running", "navRunning")
-        self.completed_button = self._nav_button("Completed", "navCompleted")
-        self.failed_button = self._nav_button("Failed / Resume", "navFailed")
+        brand.setObjectName("brand")
+        top_layout.addWidget(brand)
+        self.setup_button = self._nav_button("1  Setup", "navSetup")
+        self.project_button = self._nav_button("2  Project", "navProject")
+        self.dataset_button = self._nav_button("3  Dataset", "navDataset")
+        self.progress_button = self._nav_button("4  Training", "navProgress")
+        self.completion_button = self._nav_button("5  Result", "navCompletion")
+        self.settings_button = self._nav_button("Settings", "navSettings")
+        self._page_buttons = QButtonGroup(self)
+        self._page_buttons.setExclusive(True)
         for button in (
-            self.new_project_button,
+            self.setup_button,
+            self.project_button,
+            self.dataset_button,
+            self.progress_button,
+            self.completion_button,
+        ):
+            self._page_buttons.addButton(button)
+            top_layout.addWidget(button)
+        top_layout.addStretch(1)
+        self._page_buttons.addButton(self.settings_button)
+        top_layout.addWidget(self.settings_button)
+        self.theme_toggle = ThemeToggleButton()
+        top_layout.addWidget(self.theme_toggle)
+        root_layout.addWidget(top_bar)
+
+        body = QWidget()
+        body_layout = QHBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+        rail = QFrame()
+        rail.setObjectName("projectRail")
+        rail.setMinimumWidth(240)
+        rail.setMaximumWidth(320)
+        rail_layout = QVBoxLayout(rail)
+        rail_layout.setContentsMargins(16, 16, 12, 16)
+        self.new_project_button = QPushButton("+  New project")
+        self.new_project_button.setObjectName("navNewProject")
+        self.new_project_button.setProperty("primary", True)
+        rail_layout.addWidget(self.new_project_button)
+        projects_label = QLabel("Projects")
+        projects_label.setProperty("role", "section")
+        rail_layout.addWidget(projects_label)
+        filters = QHBoxLayout()
+        filters.setSpacing(4)
+        self.recent_button = self._filter_button("All", "navRecent")
+        self.running_button = self._filter_button("Running", "navRunning")
+        self.completed_button = self._filter_button("Done", "navCompleted")
+        self.failed_button = self._filter_button("Resume", "navFailed")
+        self.failed_button.setToolTip("Failed, cancelled, or resumable projects")
+        self._filter_buttons = QButtonGroup(self)
+        self._filter_buttons.setExclusive(True)
+        for button in (
             self.recent_button,
             self.running_button,
             self.completed_button,
             self.failed_button,
         ):
-            side_layout.addWidget(button)
-        recent_label = QLabel("Projects")
-        recent_label.setStyleSheet("font-weight: 600; padding-top: 8px;")
-        side_layout.addWidget(recent_label)
+            self._filter_buttons.addButton(button)
+            filters.addWidget(button)
+        self.recent_button.setChecked(True)
+        rail_layout.addLayout(filters)
+        self.recent_summary = QLabel()
+        self.recent_summary.setObjectName("recentSummary")
+        self.recent_summary.setProperty("role", "muted")
+        rail_layout.addWidget(self.recent_summary)
         self.recent_list = QListWidget()
         self.recent_list.setObjectName("recentProjects")
-        self.recent_list.setStyleSheet("background: #101828; color: white; border: 0;")
+        self.recent_list.setSpacing(2)
         self.recent_list.itemActivated.connect(self._activate_recent)
-        side_layout.addWidget(self.recent_list, 1)
-        self.dataset_button = self._nav_button("Dataset Review", "navDataset")
-        self.progress_button = self._nav_button("Progress", "navProgress")
-        self.completion_button = self._nav_button("Completion", "navCompletion")
-        self.setup_button = self._nav_button("Setup", "navSetup")
-        self.settings_button = self._nav_button("Settings", "navSettings")
-        for button in (
-            self.dataset_button,
-            self.progress_button,
-            self.completion_button,
-            self.setup_button,
-            self.settings_button,
-        ):
-            side_layout.addWidget(button)
-        root_layout.addWidget(sidebar)
+        rail_layout.addWidget(self.recent_list, 1)
+        body_layout.addWidget(rail)
 
         self.pages = QStackedWidget()
         self.pages.setObjectName("mainPages")
@@ -112,35 +165,154 @@ class MainWindow(QMainWindow):
         self.progress_view = ProgressView()
         self.completion_view = CompletionView()
         self.settings_view = SettingsView()
-        for page in (
-            self.setup_view,
-            self.project_editor,
-            self.dataset_review,
-            self.progress_view,
-            self.completion_view,
-            self.settings_view,
-        ):
+        self._page_for_button = {
+            self.setup_button: self.setup_view,
+            self.project_button: self.project_editor,
+            self.dataset_button: self.dataset_review,
+            self.progress_button: self.progress_view,
+            self.completion_button: self.completion_view,
+            self.settings_button: self.settings_view,
+        }
+        for page in self._page_for_button.values():
+            page.setContentsMargins(24, 16, 24, 16)
             self.pages.addWidget(page)
-        root_layout.addWidget(self.pages, 1)
+        self.pages.currentChanged.connect(self._sync_navigation)
+        body_layout.addWidget(self.pages, 1)
+        root_layout.addWidget(body, 1)
         self.setCentralWidget(root)
+
+        self._theme: ThemeName = normalize_theme(
+            getattr(getattr(controller, "settings", None), "ui_theme", "light")
+        )
+        self.apply_theme(self._theme)
+        self.theme_toggle.theme_requested.connect(self._theme_requested)
 
         self._connect_actions()
         self._load_destinations()
         self.refresh_recent_projects()
-        self.refresh_gpus()
-        self.refresh_setup(initial=True)
+        if background_startup:
+            self._start_background_startup()
+        else:
+            self.refresh_gpus()
+            self.refresh_setup(initial=True)
+            self._sync_navigation()
+
+    # Theme -----------------------------------------------------------------------------
+
+    @property
+    def theme(self) -> ThemeName:
+        return self._theme
+
+    def apply_theme(self, name: ThemeName) -> None:
+        self._theme = name
+        apply_theme(self, name)
+        self.theme_toggle.set_theme(name)
+
+    def _theme_requested(self, requested: str) -> None:
+        previous = self._theme
+        target = normalize_theme(requested)
+        self.apply_theme(target)
+        save = getattr(self.controller, "save_ui_theme", None)
+        if not callable(save):
+            self.statusBar().showMessage("Theme applied for this session only.")
+            return
+        try:
+            save(target)
+        except Exception as error:
+            # Keep display and persisted state identical: roll back and report.
+            self.apply_theme(previous)
+            self.statusBar().showMessage(
+                f"Could not save the theme ({type(error).__name__}: {error}); kept {previous}."
+            )
+            return
+        self.statusBar().showMessage(f"{target.title()} theme saved.")
+
+    # Navigation ------------------------------------------------------------------------
+
+    def _sync_navigation(self, *_args: object) -> None:
+        current = self.pages.currentWidget()
+        for button, page in self._page_for_button.items():
+            if page is current:
+                button.setChecked(True)
+                return
+
+    # Startup ---------------------------------------------------------------------------
+
+    def _start_background_startup(self) -> None:
+        self.setup_view.set_checks(
+            (
+                {
+                    "name": "Setup checks",
+                    "status": "checking",
+                    "detail": "Checking tools, GPUs and the managed runtime in the background…",
+                    "repairable": False,
+                },
+            )
+        )
+        self.pages.setCurrentWidget(self.setup_view)
+        self.statusBar().showMessage("Checking setup in the background…")
+        thread = QThread(self)
+        thread.setObjectName("startup-checks")
+        worker = ApplicationActionWorker(self._collect_startup_state)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.completed.connect(self._startup_succeeded)
+        worker.failed.connect(self._startup_failed)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda current=thread: self._startup_thread_finished(current))
+        thread.finished.connect(thread.deleteLater)
+        self._startup_thread = thread
+        self._startup_worker = worker
+        thread.start()
+
+    def _collect_startup_state(self) -> dict[str, object]:
+        result: dict[str, object] = {}
+        try:
+            result["checks"] = tuple(self.controller.setup_checks())
+        except Exception as error:
+            result["checks_error"] = f"{type(error).__name__}: {error}"
+        try:
+            result["gpus"] = tuple(self.controller.discover_gpus())
+        except Exception as error:
+            result["gpus_error"] = f"{type(error).__name__}: {error}"
+        return result
+
+    def _startup_succeeded(self, raw: object) -> None:
+        data = raw if isinstance(raw, Mapping) else {}
+        gpus = data.get("gpus", ())
+        self.project_editor.set_gpus(gpus if isinstance(gpus, Sequence) else ())
+        if "gpus_error" in data:
+            self.project_editor.validation_message.setText(
+                f"GPU discovery failed: {data['gpus_error']}"
+            )
+        checks = data.get("checks")
+        error = data.get("checks_error")
+        self.refresh_setup(
+            initial=True,
+            checks=checks if isinstance(checks, Sequence) else None,
+            error=str(error) if error else None,
+        )
+        self.statusBar().showMessage("Setup checks finished.", 4000)
+
+    def _startup_failed(self, message: str) -> None:
+        self.refresh_setup(initial=True, checks=None, error=message)
+
+    def _startup_thread_finished(self, thread: QThread) -> None:
+        if self._startup_thread is thread:
+            self._startup_thread = None
+            self._startup_worker = None
+            self._sync_navigation()
+            self.startup_finished.emit()
 
     def _connect_actions(self) -> None:
         self.new_project_button.clicked.connect(self._new_project)
         self.recent_button.clicked.connect(self.refresh_recent_projects)
-        self.running_button.clicked.connect(
-            lambda: self._filter_recent({"active", "running", "awaiting_review"})
-        )
-        self.completed_button.clicked.connect(lambda: self._filter_recent({"completed", "ready"}))
-        self.failed_button.clicked.connect(
-            lambda: self._filter_recent(
-                {"failed", "failed_recoverable", "failed_fatal", "cancelled"}
-            )
+        self.running_button.clicked.connect(lambda: self._filter_recent(set(_RUNNING_STATUSES)))
+        self.completed_button.clicked.connect(lambda: self._filter_recent(set(_COMPLETED_STATUSES)))
+        self.failed_button.clicked.connect(lambda: self._filter_recent(set(_FAILED_STATUSES)))
+        self.project_button.clicked.connect(
+            lambda: self.pages.setCurrentWidget(self.project_editor)
         )
         self.dataset_button.clicked.connect(
             lambda: self.pages.setCurrentWidget(self.dataset_review)
@@ -177,17 +349,26 @@ class MainWindow(QMainWindow):
         self.completion_view.new_project_requested.connect(self._new_project)
         self.settings_view.save_requested.connect(self.save_destinations)
 
-    def refresh_setup(self, *, initial: bool = False) -> None:
+    def refresh_setup(
+        self,
+        *,
+        initial: bool = False,
+        checks: Sequence[Mapping[str, Any]] | None = None,
+        error: str | None = None,
+    ) -> None:
         try:
-            checks = self.controller.setup_checks()
-            self.setup_view.set_checks(checks)
-        except Exception as error:
+            if error is not None:
+                raise RuntimeError(error)
+            resolved = checks if checks is not None else self.controller.setup_checks()
+            self.setup_view.set_checks(resolved)
+        except Exception as failure:
+            detail = error if error is not None else f"{type(failure).__name__}: {failure}"
             self.setup_view.set_checks(
                 (
                     {
                         "name": "Setup checks",
                         "status": "error",
-                        "detail": f"{type(error).__name__}: {error}",
+                        "detail": detail,
                         "repairable": False,
                     },
                 )
@@ -257,6 +438,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"Could not load recent projects: {type(error).__name__}: {error}"
             )
+        self.recent_button.setChecked(True)
         self._render_recent(self._recent_values)
 
     def create_project_structure(self, name: str) -> None:
@@ -648,7 +830,12 @@ class MainWindow(QMainWindow):
             status = str(value.get("status", "unknown"))
             item = QListWidgetItem(f"{name}\n{status}")
             item.setData(Qt.ItemDataRole.UserRole, dict(value))
+            item.setToolTip(f"{name} — {status}")
             self.recent_list.addItem(item)
+        total = len(self._recent_values)
+        self.recent_summary.setText(
+            f"{len(values)} of {total} projects" if len(values) != total else f"{total} projects"
+        )
 
     def _activate_recent(self, item: QListWidgetItem) -> None:
         raw = item.data(Qt.ItemDataRole.UserRole)
@@ -712,9 +899,25 @@ class MainWindow(QMainWindow):
     def _nav_button(text: str, object_name: str) -> QPushButton:
         button = QPushButton(text)
         button.setObjectName(object_name)
+        button.setProperty("nav", True)
+        button.setCheckable(True)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        return button
+
+    @staticmethod
+    def _filter_button(text: str, object_name: str) -> QPushButton:
+        button = QPushButton(text)
+        button.setObjectName(object_name)
+        button.setProperty("filter", True)
+        button.setCheckable(True)
         return button
 
     def closeEvent(self, event: Any) -> None:
+        if self._startup_thread is not None and not self._startup_thread.wait(5000):
+            # Destroying a running QThread aborts the process; wait for the probes.
+            event.ignore()
+            self.statusBar().showMessage("Setup checks are still finishing. Close again shortly.")
+            return
         if self._action_thread is not None:
             event.ignore()
             self.statusBar().showMessage(

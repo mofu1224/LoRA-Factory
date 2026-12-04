@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import Any
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -28,8 +28,10 @@ from lora_factory.caption.style_policy import STYLE_FORBIDDEN
 from lora_factory.config.models import PresetKind, validate_trigger_word
 from lora_factory.dataset.ontology import DEFAULT_ONTOLOGY
 from lora_factory.gui.contracts import DatasetItemView
+from lora_factory.gui.images import load_scaled_pixmap
 
 CATEGORIES = ("Accepted", "Warning", "Rejected", "Duplicate", "Validation")
+_THUMBNAIL_BOUNDS = QSize(96, 96)
 
 _REFINEMENT_COLUMN_COUNT = 9
 
@@ -58,8 +60,9 @@ class DatasetReviewView(QWidget):
         self._refinement_rows: dict[str, tuple[QComboBox, QLineEdit, QLineEdit]] = {}
         self.project_id = ""
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         title = QLabel("Dataset Review")
-        title.setStyleSheet("font-size: 22px; font-weight: 600;")
+        title.setProperty("role", "title")
         layout.addWidget(title)
         self.help_text = QLabel(
             "Review is optional. Include/exclude and caption overrides are available only "
@@ -83,11 +86,12 @@ class DatasetReviewView(QWidget):
         self.bulk_accept_button.clicked.connect(self._bulk_accept)
         refinement_layout.addWidget(self.bulk_accept_button)
         self.refinement_error = QLabel()
-        self.refinement_error.setStyleSheet("color: #b42318;")
+        self.refinement_error.setProperty("role", "error")
         self.refinement_error.setWordWrap(True)
         refinement_layout.addWidget(self.refinement_error)
         self.approve_refinement_button = QPushButton("Approve and continue training")
         self.approve_refinement_button.setObjectName("approveRefinement")
+        self.approve_refinement_button.setProperty("primary", True)
         self.approve_refinement_button.clicked.connect(self._request_refinement_approval)
         refinement_layout.addWidget(self.approve_refinement_button)
         self.refinement_controls.setVisible(False)
@@ -227,7 +231,7 @@ class DatasetReviewView(QWidget):
             self.table.setItem(row, 0, include)
             filename = QTableWidgetItem(item.original_filename)
             if item.thumbnail_path and item.thumbnail_path.is_file():
-                pixmap = QPixmap(str(item.thumbnail_path))
+                pixmap = load_scaled_pixmap(item.thumbnail_path, _THUMBNAIL_BOUNDS)
                 if not pixmap.isNull():
                     filename.setIcon(QIcon(pixmap))
             filename.setToolTip(item.original_filename)

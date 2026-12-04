@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from lora_factory.gui.theme import set_role
+
 DESTINATIONS = (
     ("a1111", "AUTOMATIC1111 LoRA folder"),
     ("forge", "Forge LoRA folder"),
@@ -35,8 +37,9 @@ class SettingsView(QWidget):
         self._paths: dict[str, QLineEdit] = {}
         self._enabled: dict[str, QCheckBox] = {}
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         title = QLabel("Settings")
-        title.setStyleSheet("font-size: 22px; font-weight: 600;")
+        title.setProperty("role", "title")
         layout.addWidget(title)
         explanation = QLabel(
             "Register one or more Stable Diffusion LoRA folders. Copy actions use Application "
@@ -105,11 +108,11 @@ class SettingsView(QWidget):
         return values
 
     def saved(self) -> None:
-        self.status.setStyleSheet("color: #067647;")
+        set_role(self.status, "success")
         self.status.setText("Destinations saved.")
 
     def save_failed(self, message: str) -> None:
-        self.status.setStyleSheet("color: #b42318;")
+        set_role(self.status, "error")
         self.status.setText(message)
 
     def _choose(self, kind: str) -> None:

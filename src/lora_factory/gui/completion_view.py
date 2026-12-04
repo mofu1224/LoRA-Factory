@@ -20,6 +20,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from lora_factory.gui.images import load_scaled_pixmap
+from lora_factory.gui.theme import set_role
+
 
 class CompletionView(QWidget):
     """Expose the immediately usable final LoRA and top alternatives."""
@@ -35,13 +38,14 @@ class CompletionView(QWidget):
         self.project_id = ""
         self._model_path = ""
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         contents = QWidget()
         layout = QVBoxLayout(contents)
-        self.title = QLabel("Completed")
+        self.title = QLabel("✓ Completed")
         self.title.setObjectName("completionTitle")
-        self.title.setStyleSheet("font-size: 24px; font-weight: 650; color: #067647;")
+        self.title.setProperty("role", "title")
         layout.addWidget(self.title)
         self.action_status = QLabel()
         self.action_status.setObjectName("completionActionStatus")
@@ -79,7 +83,7 @@ class CompletionView(QWidget):
         self.preview.setObjectName("previewImage")
         self.preview.setMinimumSize(260, 220)
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setStyleSheet("border: 1px solid #999;")
+        self.preview.setProperty("role", "summary")
         preview_column.addWidget(self.preview)
         comparison_column = QVBoxLayout()
         comparison_column.addWidget(QLabel("Checkpoint / weight comparison"))
@@ -87,14 +91,14 @@ class CompletionView(QWidget):
         self.comparison.setObjectName("comparisonGrid")
         self.comparison.setMinimumSize(360, 220)
         self.comparison.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.comparison.setStyleSheet("border: 1px solid #999;")
+        self.comparison.setProperty("role", "summary")
         comparison_column.addWidget(self.comparison)
         previews.addLayout(preview_column)
         previews.addLayout(comparison_column)
         layout.addLayout(previews)
 
         alternatives_title = QLabel("Top alternatives (manual override)")
-        alternatives_title.setStyleSheet("font-weight: 600;")
+        alternatives_title.setProperty("role", "section")
         layout.addWidget(alternatives_title)
         self.alternatives = QListWidget()
         self.alternatives.setObjectName("alternatives")
@@ -211,19 +215,19 @@ class CompletionView(QWidget):
         self.action_status.setText("Selected alternative is now the Final LoRA.")
 
     def action_succeeded(self, message: str) -> None:
-        self.action_status.setStyleSheet("color: #067647;")
+        set_role(self.action_status, "success")
         self.action_status.setText(message)
 
     def action_failed(self, message: str) -> None:
         self.action_status.setText(message)
-        self.action_status.setStyleSheet("color: #b42318;")
+        set_role(self.action_status, "error")
 
     def set_action_busy(self, busy: bool, message: str = "") -> None:
         self.promote_button.setEnabled(not busy)
         for button in self.copy_buttons:
             button.setEnabled(not busy)
         if busy and message:
-            self.action_status.setStyleSheet("")
+            set_role(self.action_status, "muted")
             self.action_status.setText(message)
 
     def _request_promotion(self) -> None:
@@ -239,15 +243,9 @@ class CompletionView(QWidget):
     def _set_image(label: QLabel, raw_path: object, fallback: str) -> None:
         path = Path(str(raw_path)) if raw_path else None
         if path and path.is_file():
-            pixmap = QPixmap(str(path))
+            pixmap = load_scaled_pixmap(path, label.minimumSize())
             if not pixmap.isNull():
-                label.setPixmap(
-                    pixmap.scaled(
-                        label.minimumSize(),
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                )
+                label.setPixmap(pixmap)
                 return
         label.setPixmap(QPixmap())
         label.setText(fallback)

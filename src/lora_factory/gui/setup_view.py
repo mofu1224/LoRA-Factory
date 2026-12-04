@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
@@ -31,14 +31,16 @@ class SetupView(QWidget):
         super().__init__(parent)
         self._checks: list[SetupCheckView] = []
         layout = QVBoxLayout(self)
-        title = QLabel("First-run Setup")
-        title.setStyleSheet("font-size: 22px; font-weight: 600;")
+        layout.setContentsMargins(0, 0, 0, 0)
+        title = QLabel("Setup")
+        title.setProperty("role", "title")
         layout.addWidget(title)
         description = QLabel(
             "LoRA Factory checks Codex, Git, the managed Python runtime, NVIDIA/CUDA, "
             "PyTorch, ONNX Runtime, sd-scripts and available disk space. Repairable items "
             "can be handled here without a command prompt."
         )
+        description.setProperty("role", "muted")
         description.setWordWrap(True)
         layout.addWidget(description)
         self.summary = QLabel()
@@ -63,6 +65,7 @@ class SetupView(QWidget):
         layout.addWidget(self.refresh_button)
         self.continue_button = QPushButton("Continue to project editor")
         self.continue_button.setObjectName("continueFromSetup")
+        self.continue_button.setProperty("primary", True)
         self.continue_button.clicked.connect(self.continue_requested)
         layout.addWidget(self.continue_button)
 
@@ -71,11 +74,14 @@ class SetupView(QWidget):
         self.table.setRowCount(len(self._checks))
         for row, check in enumerate(self._checks):
             name = QTableWidgetItem(check.name)
-            status = QTableWidgetItem(check.status.upper())
+            # Symbol + weight convey state; the theme stays monochrome.
+            marker = "✓" if check.healthy else "✕"
+            status = QTableWidgetItem(f"{marker} {check.status.upper()}")
             detail = QTableWidgetItem(check.detail)
             detail.setToolTip(check.detail)
-            color = QColor("#067647" if check.healthy else "#b42318")
-            status.setForeground(color)
+            font = QFont(status.font())
+            font.setBold(not check.healthy)
+            status.setFont(font)
             status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.table.setItem(row, 0, name)
             self.table.setItem(row, 1, status)

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -33,6 +33,7 @@ from lora_factory.config.models import (
     AdvancedOverrides,
     BackendMode,
     CodexRefinementMode,
+    ModelComponents,
     PresetKind,
     ProjectConfig,
     ProjectDraft,
@@ -40,6 +41,16 @@ from lora_factory.config.models import (
 )
 from lora_factory.config.validation import trigger_token_collision_warning
 from lora_factory.gui.contracts import GpuView
+from lora_factory.gui.theme import set_role
+from lora_factory.model.families import (
+    COMPONENT_LABELS,
+    FAMILY_SPECS,
+    ComponentRole,
+    ModelFamily,
+    PredictionType,
+    family_spec,
+)
+from lora_factory.model.inspector import ModelInspection, ModelInspectionError, inspect_base_model
 
 
 class AdvancedSettingsDialog(QDialog):
@@ -66,8 +77,11 @@ class AdvancedSettingsDialog(QDialog):
         self.resolution = QComboBox()
         self.resolution.setObjectName("advancedResolution")
         self.resolution.addItem("Auto", None)
-        for value in (768, 896, 1024):
+        for value in (512, 640, 768, 896, 1024):
             self.resolution.addItem(str(value), value)
+        self.resolution.setToolTip(
+            "512 / 640 apply to SD 1.x; SDXL and transformer models use 768 to 1024."
+        )
         if current.resolution is not None:
             self.resolution.setCurrentText(str(current.resolution))
         form.addRow("Resolution", self.resolution)
@@ -198,23 +212,36 @@ class ProjectEditor(QWidget):
         self._gpus: list[GpuView] = []
         self._resume_existing = False
         self._resume_project_id = ""
+        self._inspection: ModelInspection | None = None
+        self._component_inputs: dict[ComponentRole, QLineEdit] = {}
+        self._component_rows: dict[ComponentRole, QWidget] = {}
+        self._inspection_timer = QTimer(self)
+        self._inspection_timer.setSingleShot(True)
+        self._inspection_timer.setInterval(250)
+        self._inspection_timer.timeout.connect(self.refresh_model_inspection)
 
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
         header = QLabel("Create a LoRA")
         header.setObjectName("projectEditorTitle")
-        header.setStyleSheet("font-size: 22px; font-weight: 600;")
+        header.setProperty("role", "title")
         outer.addWidget(header)
         intro = QLabel(
-            "Choose the model, original images and allowed GPUs. LoRA Factory copies source "
-            "images into an immutable project snapshot and plans the technical settings."
+            "Choose the base model, original images and allowed GPUs. LoRA Factory copies "
+            "source images into an immutable project snapshot and plans the technical settings "
+            "for the detected model family."
         )
+        intro.setProperty("role", "muted")
         intro.setWordWrap(True)
         outer.addWidget(intro)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         contents = QWidget()
+        contents.setMaximumWidth(1080)
         content_layout = QVBoxLayout(contents)
+        content_layout.setContentsMargins(0, 8, 16, 16)
+        content_layout.addWidget(self._section("1  Project"))
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
@@ -284,14 +311,21 @@ class ProjectEditor(QWidget):
         self.trigger_warning = QLabel()
         self.trigger_warning.setObjectName("triggerWarning")
         self.trigger_warning.setWordWrap(True)
-        self.trigger_warning.setStyleSheet("color: #b42318;")
+        self.trigger_warning.setProperty("role", "error")
         form.addRow("", self.trigger_warning)
         self.trigger_token.textChanged.connect(self._update_trigger_warning)
         self.trigger_word_mode.currentIndexChanged.connect(self._update_trigger_mode)
         self._update_trigger_mode()
+        content_layout.addLayout(form)
 
+        content_layout.addWidget(self._section("2  Base model"))
+        model_form = QFormLayout()
+        model_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        self._model_form = model_form
         self.base_model = QLineEdit()
         self.base_model.setObjectName("baseModel")
+        self.base_model.setPlaceholderText(".safetensors checkpoint")
+        self.base_model.textChanged.connect(lambda _text: self._inspection_timer.start())
         base_row = QWidget()
         base_layout = QHBoxLayout(base_row)
         base_layout.setContentsMargins(0, 0, 0, 0)
@@ -300,9 +334,64 @@ class ProjectEditor(QWidget):
         base_button.setObjectName("browseBaseModel")
         base_button.clicked.connect(self._choose_base_model)
         base_layout.addWidget(base_button)
-        form.addRow("SDXL / Illustrious model *", base_row)
-        content_layout.addLayout(form)
+        model_form.addRow("Base model *", base_row)
+        supported = QLabel(
+            "Supported: "
+            + "; ".join(f"{spec.label} ({spec.examples})" for spec in FAMILY_SPECS.values())
+        )
+        supported.setObjectName("supportedFamilies")
+        supported.setProperty("role", "muted")
+        supported.setWordWrap(True)
+        model_form.addRow("", supported)
 
+        self.model_summary = QLabel("No base model selected.")
+        self.model_summary.setObjectName("modelSummary")
+        self.model_summary.setProperty("role", "summary")
+        self.model_summary.setWordWrap(True)
+        self.model_summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        model_form.addRow("Detected", self.model_summary)
+
+        self.model_family = QComboBox()
+        self.model_family.setObjectName("modelFamily")
+        self.model_family.addItem("Auto (from tensors)", None)
+        for family, spec in FAMILY_SPECS.items():
+            self.model_family.addItem(spec.label, family)
+        self.model_family.setToolTip(
+            "Auto is recommended. A manual choice must match the checkpoint tensors; only "
+            "FLUX.1 ↔ Chroma can be switched."
+        )
+        self.model_family.currentIndexChanged.connect(self._update_component_rows)
+        model_form.addRow("Model family", self.model_family)
+
+        self.prediction_type = QComboBox()
+        self.prediction_type.setObjectName("predictionType")
+        self.prediction_type.addItem("Auto", None)
+        self.prediction_type.addItem("ε-prediction (epsilon)", PredictionType.EPSILON)
+        self.prediction_type.addItem(
+            "v-prediction + zero terminal SNR (NoobAI v-pred)", PredictionType.V_PREDICTION
+        )
+        self.prediction_row_label = QLabel("Prediction")
+        model_form.addRow(self.prediction_row_label, self.prediction_type)
+
+        for role in ComponentRole:
+            field = QLineEdit()
+            field.setObjectName(f"component_{role.value}")
+            field.setPlaceholderText(".safetensors")
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.addWidget(field)
+            browse = QPushButton("Browse…")
+            browse.setObjectName(f"browseComponent_{role.value}")
+            browse.clicked.connect(lambda _checked=False, r=role: self._choose_component(r))
+            row_layout.addWidget(browse)
+            model_form.addRow(COMPONENT_LABELS[role], row)
+            self._component_inputs[role] = field
+            self._component_rows[role] = row
+        content_layout.addLayout(model_form)
+        self._update_component_rows()
+
+        content_layout.addWidget(self._section("3  Training images"))
         images_box = QGroupBox("Training images *")
         images_layout = QVBoxLayout(images_box)
         immutable_note = QLabel(
@@ -331,6 +420,7 @@ class ProjectEditor(QWidget):
         images_layout.addWidget(self.training_paths)
         content_layout.addWidget(images_box)
 
+        content_layout.addWidget(self._section("4  GPU"))
         self.gpu_box = QGroupBox("CUDA devices *")
         self.gpu_layout = QVBoxLayout(self.gpu_box)
         self.gpu_note = QLabel(
@@ -345,6 +435,7 @@ class ProjectEditor(QWidget):
         self.gpu_layout.addWidget(self.auto_select_gpu)
         content_layout.addWidget(self.gpu_box)
 
+        content_layout.addWidget(self._section("5  Output"))
         output_form = QFormLayout()
         self.output_folder = QLineEdit()
         self.output_folder.setObjectName("outputFolder")
@@ -378,16 +469,122 @@ class ProjectEditor(QWidget):
         self.validation_message = QLabel()
         self.validation_message.setObjectName("validationMessage")
         self.validation_message.setWordWrap(True)
-        self.validation_message.setStyleSheet("color: #b42318;")
+        self.validation_message.setProperty("role", "error")
         content_layout.addWidget(self.validation_message)
         self.start_button = QPushButton("Create LoRA")
         self.start_button.setObjectName("startPipeline")
+        self.start_button.setProperty("primary", True)
         self.start_button.setMinimumHeight(42)
         self.start_button.clicked.connect(self.validate_and_start)
         content_layout.addWidget(self.start_button)
         content_layout.addStretch()
         scroll.setWidget(contents)
         outer.addWidget(scroll)
+
+    @staticmethod
+    def _section(text: str) -> QLabel:
+        label = QLabel(text)
+        label.setProperty("role", "section")
+        return label
+
+    # Base model ------------------------------------------------------------------------
+
+    def selected_family(self) -> ModelFamily | None:
+        """Explicit override, otherwise the family detected from the checkpoint tensors."""
+
+        override = self.model_family.currentData()
+        if isinstance(override, ModelFamily):
+            return override
+        return self._inspection.family if self._inspection is not None else None
+
+    def refresh_model_inspection(self) -> None:
+        """Header-only inspection: fast enough for the GUI thread, no full-file hash."""
+
+        self._inspection_timer.stop()
+        raw = self.base_model.text().strip()
+        self._inspection = None
+        if not raw:
+            self.model_summary.setText("No base model selected.")
+        else:
+            try:
+                self._inspection = inspect_base_model(Path(raw), compute_hash=False)
+            except (ModelInspectionError, OSError) as error:
+                self.model_summary.setText(f"Not inspected yet: {error}")
+            else:
+                self.model_summary.setText(self._describe(self._inspection))
+        self._update_component_rows()
+
+    @staticmethod
+    def _describe(inspection: ModelInspection) -> str:
+        if inspection.family is None:
+            return "UNSUPPORTED — " + ("; ".join(inspection.warnings) or "unknown layout")
+        spec = family_spec(inspection.family)
+        lines = [
+            f"Family: {spec.label}",
+            f"Prediction: {inspection.resolved_prediction.value}",
+            f"Size: {inspection.file_size / 1024**3:.2f} GiB, {inspection.tensor_count} tensors",
+        ]
+        if inspection.lineage:
+            lines.append("Lineage hints: " + ", ".join(inspection.lineage))
+        if inspection.embedded_components:
+            lines.append(
+                "Embedded: " + ", ".join(role.value for role in inspection.embedded_components)
+            )
+        if inspection.warnings:
+            lines.append("Notes: " + "; ".join(inspection.warnings))
+        return "\n".join(lines)
+
+    def _update_component_rows(self) -> None:
+        family = self.selected_family()
+        spec = family_spec(family) if family is not None else None
+        embedded = set(self._inspection.embedded_components) if self._inspection else set()
+        needed = (
+            {*spec.required_components, *spec.optional_components} if spec is not None else set()
+        )
+        for role, row in self._component_rows.items():
+            has_value = bool(self._component_inputs[role].text().strip())
+            visible = role in needed or has_value
+            self._model_form.setRowVisible(row, visible)
+            required = spec is not None and role in spec.required_components
+            self._component_inputs[role].setPlaceholderText(
+                "Embedded in the checkpoint"
+                if role in embedded
+                else "Required .safetensors"
+                if required
+                else "Optional .safetensors"
+            )
+        unet_family = family in {None, ModelFamily.SD1, ModelFamily.SDXL}
+        self._model_form.setRowVisible(self.prediction_type, unet_family)
+
+    def model_components(self) -> ModelComponents:
+        values = {
+            role.value: Path(text)
+            for role, field in self._component_inputs.items()
+            if (text := field.text().strip())
+        }
+        return ModelComponents.model_validate(values)
+
+    def missing_required_components(self) -> tuple[ComponentRole, ...]:
+        family = self.selected_family()
+        if family is None:
+            return ()
+        embedded = set(self._inspection.embedded_components) if self._inspection else set()
+        return tuple(
+            role
+            for role in family_spec(family).required_components
+            if role not in embedded and not self._component_inputs[role].text().strip()
+        )
+
+    def _choose_component(self, role: ComponentRole) -> None:
+        field = self._component_inputs[role]
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"Choose {COMPONENT_LABELS[role]}",
+            field.text(),
+            "safetensors (*.safetensors);;All files (*)",
+        )
+        if path:
+            field.setText(path)
 
     def _update_trigger_warning(self, value: str) -> None:
         self.trigger_warning.setText(trigger_token_collision_warning(value) or "")
@@ -477,9 +674,17 @@ class ProjectEditor(QWidget):
             return
         try:
             if not self.base_model.text().strip():
-                raise ValueError("Choose an SDXL or Illustrious base model.")
+                raise ValueError("Choose a base model (.safetensors).")
             if not self.output_folder.text().strip():
                 raise ValueError("Choose an output folder.")
+            self.refresh_model_inspection()
+            missing = self.missing_required_components()
+            if missing:
+                family = self.selected_family()
+                label = family_spec(family).label if family is not None else "This model"
+                raise ValueError(
+                    f"{label} also needs: " + ", ".join(COMPONENT_LABELS[role] for role in missing)
+                )
             config = ProjectConfig(
                 project_id=self.lora_name.text().strip(),
                 lora_name=self.lora_name.text().strip(),
@@ -494,6 +699,13 @@ class ProjectEditor(QWidget):
                 backend_mode=self._backend_mode,
                 quality_mode=self.quality_mode.isChecked(),
                 advanced=self._advanced,
+                model_family=self.model_family.currentData(),
+                prediction_type=(
+                    self.prediction_type.currentData()
+                    if self.selected_family() in {None, ModelFamily.SD1, ModelFamily.SDXL}
+                    else None
+                ),
+                model_components=self.model_components(),
             )
         except (ValidationError, ValueError) as error:
             if isinstance(error, ValidationError):
@@ -525,11 +737,11 @@ class ProjectEditor(QWidget):
 
     def project_creation_succeeded(self, path: str, *, created: bool) -> None:
         action = "Created" if created else "Already exists"
-        self.project_creation_status.setStyleSheet("color: #067647;")
+        set_role(self.project_creation_status, "success")
         self.project_creation_status.setText(f"{action}: {path}")
 
     def project_creation_failed(self, message: str) -> None:
-        self.project_creation_status.setStyleSheet("color: #b42318;")
+        set_role(self.project_creation_status, "error")
         self.project_creation_status.setText(f"Could not add project: {message}")
 
     def set_busy(self, busy: bool) -> None:
@@ -588,6 +800,26 @@ class ProjectEditor(QWidget):
             self._advanced = AdvancedOverrides.model_validate(raw_advanced)
         raw_backend = str(read("backend_mode", self._backend_mode.value))
         self._backend_mode = BackendMode(raw_backend)
+        raw_family = read("model_family", None)
+        family_index = self.model_family.findData(ModelFamily(str(raw_family))) if raw_family else 0
+        self.model_family.setCurrentIndex(max(family_index, 0))
+        raw_prediction = read("prediction_type", None)
+        prediction_index = (
+            self.prediction_type.findData(PredictionType(str(raw_prediction)))
+            if raw_prediction
+            else 0
+        )
+        self.prediction_type.setCurrentIndex(max(prediction_index, 0))
+        raw_components = read("model_components", None)
+        components = (
+            ModelComponents.model_validate(raw_components)
+            if raw_components is not None
+            else ModelComponents()
+        )
+        for role, field in self._component_inputs.items():
+            value = components.get(role)
+            field.setText(str(value) if value is not None else "")
+        self.refresh_model_inspection()
         project_root = str(read("project_root", ""))
         if project_root:
             self.project_creation_succeeded(project_root, created=False)
@@ -609,6 +841,11 @@ class ProjectEditor(QWidget):
         )
         self.trigger_token.clear()
         self.base_model.clear()
+        self.model_family.setCurrentIndex(0)
+        self.prediction_type.setCurrentIndex(0)
+        for field in self._component_inputs.values():
+            field.clear()
+        self.refresh_model_inspection()
         self.training_paths.clear()
         for checkbox in self._gpu_checkboxes.values():
             checkbox.setChecked(False)
@@ -624,7 +861,7 @@ class ProjectEditor(QWidget):
             self,
             "Choose base model",
             self.base_model.text(),
-            "Stable Diffusion checkpoint (*.safetensors *.ckpt);;All files (*)",
+            "Base model (*.safetensors);;All files (*)",
         )
         if path:
             self.base_model.setText(path)
