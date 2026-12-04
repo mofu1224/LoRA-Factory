@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -50,6 +51,9 @@ class MainWindow(QMainWindow):
     pipeline_completed = Signal(object)
     pipeline_failed = Signal(str)
     startup_finished = Signal()
+    # Emitted from the model-listing Python thread; delivered queued on the GUI thread.
+    _models_listed_signal = Signal(object)
+    _models_failed_signal = Signal(str)
 
     def __init__(
         self,
@@ -70,10 +74,14 @@ class MainWindow(QMainWindow):
         self._active_config: ProjectConfig | None = None
         self._quick_start_running = False
         self._assistant_models_listed = False
-        self._models_thread: QThread | None = None
-        self._models_worker: ApplicationActionWorker | None = None
+        # Model listing runs on a plain Python thread, not a QThread: switching providers
+        # starts many short listings, and destroying a QThread that is still finishing
+        # can abort Qt or deadlock on the GIL.
+        self._models_thread: threading.Thread | None = None
         self._pending_models_request: dict[str, Any] | None = None
         self._models_closed = False
+        self._models_listed_signal.connect(self._assistant_models_ready)
+        self._models_failed_signal.connect(self._assistant_models_failed)
         self._pending_refinement_project_id = ""
         self._recent_values: list[dict[str, Any]] = []
         self.setWindowTitle("LoRA Factory")
@@ -275,7 +283,9 @@ class MainWindow(QMainWindow):
         worker.completed.connect(self._startup_succeeded)
         worker.failed.connect(self._startup_failed)
         worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
+        # No worker.deleteLater: destroying a Python-made QObject on its worker thread
+        # takes the GIL inside Qt's object locks and can deadlock the GUI thread. The
+        # worker is released on the GUI thread once the thread has finished.
         thread.finished.connect(self._thread_finished)
         thread.finished.connect(thread.deleteLater)
         self._startup_thread = thread
@@ -557,33 +567,41 @@ class MainWindow(QMainWindow):
             self._pending_models_request = dict(values)  # run the latest after this one
             return
         request = dict(values)
-        thread = QThread(self)
-        thread.setObjectName("assistant-models")
-        worker = ApplicationActionWorker(lambda: method(request))
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.completed.connect(self._assistant_models_ready)
-        worker.failed.connect(self._assistant_models_failed)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(self._thread_finished)
-        thread.finished.connect(thread.deleteLater)
+
+        def list_models() -> None:
+            try:
+                result = method(request)
+            except Exception as error:
+                outcome: tuple[str, object] = ("failed", f"{type(error).__name__}: {error}")
+            else:
+                outcome = ("listed", result)
+            try:  # queued to the GUI thread; the window may already be gone
+                if outcome[0] == "listed":
+                    self._models_listed_signal.emit(outcome[1])
+                else:
+                    self._models_failed_signal.emit(str(outcome[1]))
+            except RuntimeError:
+                pass
+
+        thread = threading.Thread(target=list_models, name="assistant-models", daemon=True)
         self._models_thread = thread
-        self._models_worker = worker
         thread.start()
 
     @Slot(object)
     def _assistant_models_ready(self, result: object) -> None:
-        self._assistant_models_listed = True
-        self.settings_view.assistant.set_models(as_mapping(result))
+        if not self._models_closed:
+            self._assistant_models_listed = True
+            self.settings_view.assistant.set_models(as_mapping(result))
+        self._models_thread_finished()
 
     @Slot(str)
     def _assistant_models_failed(self, message: str) -> None:
-        self.settings_view.assistant.set_models_failed(message)
+        if not self._models_closed:
+            self.settings_view.assistant.set_models_failed(message)
+        self._models_thread_finished()
 
     def _models_thread_finished(self) -> None:
         self._models_thread = None
-        self._models_worker = None
         pending, self._pending_models_request = self._pending_models_request, None
         if pending is not None:
             self._list_assistant_models(pending)
@@ -799,7 +817,7 @@ class MainWindow(QMainWindow):
         worker.completed.connect(self._on_pipeline_completed)
         worker.failed.connect(self._on_pipeline_failed)
         worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
+        # The worker is released on the GUI thread after the thread ends (see startup).
         thread.finished.connect(self._thread_finished)
         thread.finished.connect(thread.deleteLater)
         self._thread = thread
@@ -827,7 +845,7 @@ class MainWindow(QMainWindow):
         worker.completed.connect(self._action_completed)
         worker.failed.connect(self._action_failed)
         worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
+        # The worker is released on the GUI thread after the thread ends (see startup).
         thread.finished.connect(self._thread_finished)
         thread.finished.connect(thread.deleteLater)
         self._action_thread = thread
@@ -847,8 +865,6 @@ class MainWindow(QMainWindow):
             self._action_thread_finished(thread)
         elif thread is self._startup_thread:
             self._startup_thread_finished(thread)
-        elif thread is self._models_thread:
-            self._models_thread_finished()
 
     @Slot(object)
     def _action_completed(self, result: object) -> None:
@@ -1173,14 +1189,9 @@ class MainWindow(QMainWindow):
         return button
 
     def closeEvent(self, event: Any) -> None:
-        # A queued listing would otherwise start a new thread after this window closed;
-        # Qt aborts the process when a window is destroyed with that thread running.
+        # Never start a queued listing after closing. A listing still running is a daemon
+        # Python thread whose result is dropped, so closing need not wait for it.
         self._pending_models_request = None
-        if self._models_thread is not None and not self._models_thread.wait(5000):
-            # Destroying a running QThread aborts the process; the listing is bounded.
-            event.ignore()
-            self.statusBar().showMessage("Still listing AI models. Close again shortly.")
-            return
         if self._startup_thread is not None and not self._startup_thread.wait(5000):
             # Destroying a running QThread aborts the process; wait for the probes.
             event.ignore()
