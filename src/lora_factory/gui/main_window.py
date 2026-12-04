@@ -68,6 +68,7 @@ class MainWindow(QMainWindow):
         self._startup_thread: QThread | None = None
         self._startup_worker: ApplicationActionWorker | None = None
         self._active_config: ProjectConfig | None = None
+        self._quick_start_running = False
         self._pending_refinement_project_id = ""
         self._recent_values: list[dict[str, Any]] = []
         self.setWindowTitle("LoRA Factory")
@@ -466,6 +467,7 @@ class MainWindow(QMainWindow):
         self.progress_view.status.setText("Preparing the base model…")
         self.pages.setCurrentWidget(self.progress_view)
         self.pipeline_started.emit(project_hint)
+        self._quick_start_running = True
         self._launch_worker(
             PipelineWorker(self.controller, "quick_start", quick_start=request), project_hint
         )
@@ -502,7 +504,9 @@ class MainWindow(QMainWindow):
             notice = f"{label} runs on this PC; image copies do not leave the machine."
         self.project_editor.codex_image_upload_notice.setText(notice)
 
-    def _assistant_action(self, action: Callable[[], object], success: str) -> None:
+    def _assistant_action(
+        self, action: Callable[[], object], success: str, *, refresh_setup: bool = False
+    ) -> None:
         panel = self.settings_view.assistant
         panel.set_busy(True)
 
@@ -511,6 +515,9 @@ class MainWindow(QMainWindow):
             data = as_mapping(result) if result is not None else {}
             if "provider" in data and "detail" in data:
                 self._load_assistant()
+            if refresh_setup:
+                # The Setup page lists provider-specific checks; keep it current.
+                self.refresh_setup()
             if "ok" in data:
                 ok = bool(data["ok"])
                 panel.show_message(
@@ -532,7 +539,9 @@ class MainWindow(QMainWindow):
     def _save_assistant(self, values: Mapping[str, Any]) -> None:
         method = getattr(self.controller, "save_assistant_settings", None)
         if callable(method):
-            self._assistant_action(lambda: method(dict(values)), "AI settings saved.")
+            self._assistant_action(
+                lambda: method(dict(values)), "AI settings saved.", refresh_setup=True
+            )
 
     def _save_assistant_key(self, provider: str, secret: str) -> None:
         method = getattr(self.controller, "save_assistant_key", None)
@@ -869,6 +878,9 @@ class MainWindow(QMainWindow):
                 str(data.get("message", "Pipeline stopped safely and can be resumed."))
             )
             return
+        if self._quick_start_running:
+            # The next drop starts a new LoRA; never mix it with the finished images.
+            self.quick_start_view.clear_images()
         if self._active_config is not None:
             data.setdefault("trigger", self._active_config.trigger_token)
             data.setdefault("preset", self._active_config.preset.value)
@@ -888,6 +900,7 @@ class MainWindow(QMainWindow):
         if self._thread is thread:
             self._thread = None
             self._worker = None
+            self._quick_start_running = False
             self.project_editor.set_busy(False)
             self.quick_start_view.set_busy(False)
             self.dataset_review.set_run_locked(False)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -54,6 +55,26 @@ from lora_factory.util.hashing import sha256_bytes, sha256_file
 _ANTHROPIC_VERSION = "2023-06-01"
 _TOOL_NAME = "submit_review"
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+# Rate limits, overload and server errors are worth retrying after a pause.
+_TRANSIENT_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504, 529})
+_SECRET_LIKE = re.compile(r"(?i)\b(?:sk|pk|rk|hf|ghp|gho|xox[abp]|aiza)[-_A-Za-z0-9]{6,}")
+
+
+def _error_detail(body: bytes) -> str:
+    """Short, secret-free reason from a provider error body (JSON or plain text)."""
+
+    text = body[:4096].decode("utf-8", errors="replace").strip()
+    message: object = ""
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        message = "" if text.startswith("<") else text
+    else:
+        if isinstance(payload, dict):
+            error = payload.get("error", payload.get("message", ""))
+            message = error.get("message", "") if isinstance(error, dict) else error
+    cleaned = _SECRET_LIKE.sub("[redacted]", " ".join(str(message).split()))
+    return cleaned[:200]
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,11 +344,29 @@ class HttpAssistantGateway:
                 completion_observed=state["completed"],
             )
 
-        warning = self.unavailable_reason()
         if image_records and not self.settings.send_images:
-            warning = f"{self.spec.label}: image upload is turned off in Settings"
+            # The user chose not to upload images: local rules are the requested
+            # behaviour, so this is never a failure even where AI is mandatory.
+            return CodexGatewayResult(
+                response=deterministic_fallback(task_type, sanitized),
+                audit=audit(fallback_used=True),
+                warning=f"{self.spec.label}: image upload is turned off; local rules were used",
+            )
+        warning = self.unavailable_reason()
         response: StrictModel | None = None
         structured = True
+
+        def back_off(attempt: int) -> None:
+            """Wait 1 s, 2 s, … before retrying a transient failure, within the budget."""
+
+            if attempt >= self.max_attempts:
+                return  # no retry follows the last attempt, so do not wait for one
+            pause_until = min(deadline, time.monotonic() + float(attempt))
+            while time.monotonic() < pause_until:
+                if cancellation is not None and cancellation.cancelled:
+                    raise CodexCallCancelled(audit=audit(fallback_used=False))
+                time.sleep(min(0.05, max(0.0, pause_until - time.monotonic())))
+
         if warning is None:
             encoded_images = self._image_payloads(image_records)
             while state["attempts"] < self.max_attempts and response is None:
@@ -360,15 +399,16 @@ class HttpAssistantGateway:
                     break
                 except OSError as error:
                     warning = f"{self.spec.label} could not be reached ({type(error).__name__})"
+                    back_off(state["attempts"])
                     continue
                 state["status"] = reply.status
                 state["result_sha"] = sha256_bytes(reply.body)
                 if (
                     reply.status == 400
                     and structured
-                    and self.spec.protocol is (WireProtocol.OPENAI_CHAT)
+                    and self.spec.protocol is WireProtocol.OPENAI_CHAT
                 ):
-                    # Some compatible servers reject json_schema; retry with the
+                    # Some compatible servers reject json_schema; retry once with the
                     # schema in the prompt only.
                     structured = False
                     warning = f"{self.spec.label} rejected structured output; retried without it"
@@ -377,8 +417,14 @@ class HttpAssistantGateway:
                     warning = f"{self.spec.label} rejected the API key (HTTP {reply.status})"
                     break
                 if reply.status != 200:
-                    warning = f"{self.spec.label} returned HTTP {reply.status}"
-                    continue
+                    detail = _error_detail(reply.body)
+                    warning = f"{self.spec.label} returned HTTP {reply.status}" + (
+                        f": {detail}" if detail else ""
+                    )
+                    if reply.status in _TRANSIENT_STATUSES:
+                        back_off(state["attempts"])
+                        continue
+                    break  # 404 model not found, 422 invalid request: retrying cannot help.
                 state["completed"] = True
                 try:
                     response = response_model.model_validate(self._answer(reply))

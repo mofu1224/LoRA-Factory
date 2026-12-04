@@ -109,6 +109,7 @@ class QuickController:
         return GPUS
 
     def setup_checks(self) -> Sequence[Mapping[str, Any]]:
+        self.setup_calls = getattr(self, "setup_calls", 0) + 1
         return ({"name": "Managed Training Runtime", "status": "ok", "detail": "ready"},)
 
     def recent_projects(self) -> Sequence[Mapping[str, Any]]:
@@ -167,11 +168,12 @@ class QuickController:
         return {"provider": "codex_cli", "label": "Codex CLI", "ok": True, "duration_seconds": 1.2}
 
 
-def test_count_images_reads_files_and_top_level_folders(tmp_path: Path) -> None:
+def test_count_images_reads_files_folders_and_subfolders(tmp_path: Path) -> None:
     folder = _images(tmp_path / "set", 3)
+    _images(folder / "10_extra", 2)
     single = tmp_path / "single.webp"
     Image.new("RGB", (4, 4)).save(single)
-    assert count_images((folder, single, tmp_path / "missing.png")) == 4
+    assert count_images((folder, single, tmp_path / "missing.png")) == 6
 
 
 def test_presets_are_grouped_and_default_follows_last_choice(qtbot: Any) -> None:
@@ -289,6 +291,9 @@ def test_window_lands_on_quick_start_and_runs_it_in_the_background(
     assert window.pages.currentWidget() is window.completion_view
     assert window.progress_view.project_id == "Quick Project"
     assert view.start_button.isEnabled()
+    # The finished images must not be mixed into the next drop.
+    assert view.input_paths() == ()
+    assert view.image_summary.text() == "No images yet."
 
 
 def test_controllers_without_presets_keep_the_project_editor_landing(qtbot: Any) -> None:
@@ -300,6 +305,25 @@ def test_controllers_without_presets_keep_the_project_editor_landing(qtbot: Any)
 
     assert window.pages.currentWidget() is window.project_editor
     assert not window.quick_start_button.isVisible()
+
+
+def test_links_and_settings_stay_usable_in_both_themes(qtbot: Any) -> None:
+    from PySide6.QtGui import QPalette
+    from PySide6.QtWidgets import QScrollArea
+
+    from lora_factory.gui.theme import DARK, LIGHT, build_stylesheet, qt_palette
+
+    for theme in (LIGHT, DARK):
+        palette = qt_palette(theme)
+        assert palette.color(QPalette.ColorRole.Link).name().upper() == theme.text.upper()
+        assert "QFrame#dropZone QLabel { background: transparent; }" in build_stylesheet(theme)
+    window = MainWindow(QuickController())  # type: ignore[arg-type]
+    qtbot.addWidget(window)
+    assert window.settings_view.findChild(QScrollArea) is not None
+    for theme in (DARK, LIGHT):
+        window.apply_theme(theme.name)
+        # The model-card link follows the current theme's text colour.
+        assert f"color:{theme.text.lower()}" in window.quick_start_view.preset_details.text()
 
 
 def test_background_action_results_are_handled_on_the_gui_thread(qtbot: Any) -> None:
@@ -346,8 +370,10 @@ def test_assistant_panel_saves_provider_key_and_tests_connection(qtbot: Any) -> 
 
     panel.provider.setCurrentIndex(panel.provider.findData("ollama"))
     panel.model.setText("qwen-vl")
+    checks_before = controller.setup_calls
     panel.save_button.click()
     qtbot.waitUntil(lambda: window._action_thread is None, timeout=5000)
+    assert controller.setup_calls == checks_before + 1  # Setup reflects the new provider
     assert controller.saved_assistant[-1]["provider"] == "ollama"
     assert controller.saved_assistant[-1]["model"] == "qwen-vl"
     notice = window.project_editor.codex_image_upload_notice.text()

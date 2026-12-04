@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -204,8 +205,17 @@ class SettingsView(QWidget):
         super().__init__(parent)
         self._paths: dict[str, QLineEdit] = {}
         self._enabled: dict[str, QCheckBox] = {}
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        # Scroll so the AI and destination sections stay reachable at the minimum
+        # window height.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        contents = QWidget()
+        layout = QVBoxLayout(contents)
+        layout.setContentsMargins(0, 0, 12, 0)
+        scroll.setWidget(contents)
+        outer.addWidget(scroll)
         title = QLabel("Settings")
         title.setProperty("role", "title")
         layout.addWidget(title)

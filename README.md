@@ -111,7 +111,7 @@ Setupが`READY`になると`Quick start`画面が開きます。
 
 1. `Base model`でプリセットを選びます。既定のIllustrious-XL v0.1で作ったLoRAは、多くのIllustrious派生モデルで使えます。各プリセットの系統・prediction・ライセンス・ダウンロード量が表示されます。
 2. `What to learn`で`Character`（人物・キャラクター）か`Style`（絵柄）を選びます。
-3. 画像ファイルかフォルダーを枠へドラッグ＆ドロップします（`Add folder…`/`Add images…`でも可）。
+3. 画像ファイルかフォルダーを枠へドラッグ＆ドロップします（`Add folder…`/`Add images…`でも可）。フォルダーはサブフォルダーの画像も含めて取り込みます。
 
 画像が規定枚数（Character 8枚、Style 16枚）以上あると、5秒のカウントダウン後に自動で学習が始まります。
 `Cancel`で止めて設定を変えられます。自動開始は`Start automatically after images are added`で切り替えます。

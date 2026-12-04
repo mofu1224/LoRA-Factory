@@ -13,7 +13,7 @@ from typing import Literal
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QKeyEvent, QPainter, QPainterPath, QPalette, QPen, QPixmap
-from PySide6.QtWidgets import QToolButton, QWidget
+from PySide6.QtWidgets import QApplication, QToolButton, QWidget
 
 ThemeName = Literal["light", "dark"]
 
@@ -159,7 +159,8 @@ QFrame#dropZone {{
     background: {p.surface}; border: 2px dashed {p.border}; border-radius: 2px;
 }}
 QFrame#dropZone[dragActive="true"] {{ border: 2px dashed {p.strong_border}; }}
-QLabel#dropZoneTitle {{ font-size: 16px; font-weight: 700; background: transparent; }}
+QFrame#dropZone QLabel {{ background: transparent; }}
+QLabel#dropZoneTitle {{ font-size: 16px; font-weight: 700; }}
 QScrollArea {{ border: 0; }}
 QScrollBar:vertical {{ background: {p.background}; width: 10px; }}
 QScrollBar::handle:vertical {{ background: {p.border}; min-height: 24px; }}
@@ -185,6 +186,10 @@ def qt_palette(palette: ThemePalette) -> QPalette:
         QPalette.ColorRole.ToolTipBase: palette.surface,
         QPalette.ColorRole.ToolTipText: palette.text,
         QPalette.ColorRole.PlaceholderText: palette.muted,
+        # Rich-text links (model-card links) stay readable in both themes; they keep
+        # their underline, so they are still recognisable without a hue.
+        QPalette.ColorRole.Link: palette.text,
+        QPalette.ColorRole.LinkVisited: palette.muted,
     }
     for role, color in roles.items():
         result.setColor(role, QColor(color))
@@ -193,7 +198,14 @@ def qt_palette(palette: ThemePalette) -> QPalette:
 
 def apply_theme(widget: QWidget, name: ThemeName) -> ThemePalette:
     palette = PALETTES[name]
-    widget.setPalette(qt_palette(palette))
+    native = qt_palette(palette)
+    app = QApplication.instance()
+    if isinstance(app, QApplication):
+        # Style-sheet-polished widgets rebuild their palette from the application
+        # palette, so roles QSS cannot set (rich-text link colours, dialogs) must
+        # live there too.
+        app.setPalette(native)
+    widget.setPalette(native)
     widget.setStyleSheet(build_stylesheet(palette))
     return palette
 

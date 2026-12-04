@@ -146,13 +146,13 @@ def test_interrupted_download_resumes_with_range(tmp_path: Path) -> None:
     server = _Server(files, fail_after=700)
     store = ModelStore(tmp_path / "models", transport=server, chunk_bytes=100)
 
-    with pytest.raises(ModelDownloadError, match="failed verification"):
+    with pytest.raises(ModelDownloadError, match="start again to resume"):
         store.ensure(preset)
-    # A short read leaves a wrong-size part; verification removes it to stay safe.
+    # A connection that ends early keeps its part so the next start resumes it.
     assert not store.is_ready(preset)
-
     part = store.path_for(preset.checkpoint).with_name("file0.safetensors.part")
-    part.write_bytes(content[:700])
+    assert part.read_bytes() == content[:700]
+
     server.fail_after = None
     store.ensure(preset)
 
@@ -233,6 +233,45 @@ def test_hf_token_is_sent_only_when_configured(
     monkeypatch.setenv("HF_TOKEN", "hf_test_value")
     ModelStore(tmp_path / "b", transport=server).ensure(preset)
     assert server.calls[-1][1]["Authorization"] == "Bearer hf_test_value"
+
+
+def test_network_and_http_errors_explain_the_next_step(tmp_path: Path) -> None:
+    import io
+    import urllib.error
+
+    preset, files = _preset(tmp_path, b"q" * 400)
+
+    @contextmanager
+    def gated(url: str, headers: Mapping[str, str], timeout: float) -> Iterator[_Response]:
+        del headers, timeout
+        raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, io.BytesIO(b""))  # type: ignore[arg-type]
+        yield _Response(b"")
+
+    with pytest.raises(ModelDownloadError, match="HF_TOKEN"):
+        ModelStore(tmp_path / "a", transport=gated).ensure(preset)
+
+    @dataclass
+    class _Dropping:
+        payload: bytes
+        status: int = 206
+        sent: bool = False
+
+        def read(self, size: int = -1) -> bytes:
+            if self.sent:
+                raise ConnectionResetError("peer reset")
+            self.sent = True
+            return self.payload[:150]
+
+    @contextmanager
+    def dropping(url: str, headers: Mapping[str, str], timeout: float) -> Iterator[_Dropping]:
+        del headers, timeout
+        yield _Dropping(files[url])
+
+    store = ModelStore(tmp_path / "b", transport=dropping, chunk_bytes=150)
+    with pytest.raises(ModelDownloadError, match="network error"):
+        store.ensure(preset)
+    part = store.path_for(preset.checkpoint).with_name("file0.safetensors.part")
+    assert part.stat().st_size == 150  # kept for the next resume
 
 
 def test_default_transport_refuses_plain_http(tmp_path: Path) -> None:

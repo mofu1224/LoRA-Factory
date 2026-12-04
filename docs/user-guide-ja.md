@@ -50,14 +50,14 @@ Setupが未完了でもFake Backendによる動作確認はできます。Fake�
 
 1. `Base model`でプリセットを選びます。系統・prediction・未取得分のダウンロード量・ライセンス・model cardへのlinkが表示されます。
 2. `What to learn`で`Character`か`Style`を選びます。
-3. 画像fileまたはfolderを枠へdrag & dropします（`Add folder…`／`Add images…`でも可）。folderは直下の画像だけを数えます。
+3. 画像fileまたはfolderを枠へdrag & dropします（`Add folder…`／`Add images…`でも可）。folderはサブフォルダー（`10_name`形式など）の画像も含めて取り込みます。
 
 画像がCharacterで8枚、Styleで16枚以上あると、5秒のcountdown後に自動で開始します。`Cancel`で止めて設定を変えられ、`Start automatically after images are added`を外すと`Start training`を押したときだけ開始します。枚数が足りない場合は開始せず、必要枚数を表示します。
 
 開始すると次を自動で行います。
 
 - 未取得のプリセットを、Hugging Faceのcommit・file size・SHA-256を固定した状態でアプリフォルダー内`models\`へdownloadします。中断しても`.part`から続きを取得し、hashが合わないfileは削除して使いません。開始前に空き容量も確認します。
-- 画像folder名からproject名を決めます（同名があれば`_2`などを付けます）。出力先はそのprojectの`output-model`です。
+- 画像folder名からproject名を決めます（同名があれば`_2`などを付け、Windowsで使えない名前なら`LoRA`にします）。学習が完了すると画像の一覧は空に戻り、次にdropした画像は新しいLoRAになります。出力先はそのprojectの`output-model`です。
 - Trigger Word・caption・学習計画・評価・最終候補の選択を自動で行います（`AUTO`のrefinement）。
 
 LoRA名、Trigger Word、GPU、Quality modeは任意で指定できます。GPUは前回Quick startで使ったものが既定になり、初回は空きVRAMが最も多いGPUです。アクセス制限付きのmodelを取得する場合は環境変数`HF_TOKEN`を設定します。
@@ -136,7 +136,8 @@ SettingsへA1111、Forge、ComfyUIのrootまたはLoRA folderを登録するとC
 - Setupが赤い: `.\scripts\run_dev.ps1 -Console`で起動し、表示された具体的なcheckを確認します。
 - modelが拒否される: Project Editorの「Detected」欄で判定結果を確認します。対象はSDXL（Illustrious系を含む）とAnimaだけで、他の系統と未知の構成は対象外です。CLIでは`uv run lora-factory inspect-model <path>`で系統・prediction・警告を診断できます。
 - VRAMが足りない: Animaでは空きVRAMに応じてtransformer blockのCPU退避（`--blocks_to_swap`）を自動で使います。空き約6 GiB未満だと開始前に停止します。
-- プリセットのダウンロードが止まった・失敗した: もう一度開始すると`.part`から続きを取得します。hashが合わない場合はfileを削除して最初から取得し直します。空き容量不足は開始前に必要量を表示します。
+- プリセットのダウンロードが止まった・失敗した: 通信が途中で切れた場合も`.part`を残すため、もう一度開始すると続きから取得します。hashが合わない場合はfileを削除して最初から取得し直します。空き容量不足は開始前に必要量を表示します。HTTP 401/403はアクセス制限付きmodelなので`HF_TOKEN`を設定します。
+- AIの接続先がHTTP 429（利用制限）や5xxを返す: 1秒、2秒と待ってから再試行します。404（モデルIDの誤りなど）は再試行せず、サービスの説明文をSettingsとwarningに表示します（APIキーらしい文字列は伏せます）。
 - GPUが見つからない: NVIDIA driverと`nvidia-smi`を確認し、再起動後にSetupを再実行します。
 - runtimeがNOT READY: Setupの「Managed Training Runtime」で`Repair`を押し、PyTorch/ONNX/sd-scripts各行の具体的な結果を確認します。開発者向けの同等診断は`uv run lora-factory doctor --deep --strict`です。
 - disk不足: project outputとmanaged runtimeを合わせ、十分な空き容量があるdriveを選びます。

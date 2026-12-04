@@ -179,6 +179,36 @@ def test_quick_start_downloads_preset_names_project_and_trains_to_ready(
     assert second_config.trigger_token == "mychara_lfx"  # noqa: S105 - domain trigger word
 
 
+def test_quick_start_imports_subfolders_and_survives_unusable_folder_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller, _hub, preset = _controller(tmp_path, monkeypatch)
+    dataset = tmp_path / "dataset"
+    _images(dataset / "10_hero")  # kohya-style subfolder, no images at the top level
+
+    result = controller.quick_start(
+        QuickStartRequest(
+            preset_id=preset.preset_id,
+            input_paths=(dataset,),
+            gpu_uuid=GPU_UUID,
+            backend_mode=BackendMode.FAKE,
+        ),
+        lambda _event: None,
+    )
+
+    assert result["status"] == "READY"
+    config = controller.projects.load_config("dataset")
+    assert config.advanced.recursive_import is True
+
+    reserved = QuickStartRequest(
+        preset_id=preset.preset_id,
+        input_paths=(tmp_path / "CON" / "image.png",),
+        gpu_uuid=GPU_UUID,
+        backend_mode=BackendMode.FAKE,
+    )
+    assert controller._unique_project_name("", reserved) == "LoRA"
+
+
 def test_quick_start_rejects_unknown_presets_and_missing_images(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

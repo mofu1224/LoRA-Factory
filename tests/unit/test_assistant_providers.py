@@ -267,6 +267,64 @@ def test_rejected_key_and_schema_violations_are_reported(tmp_path: Path) -> None
     assert "outside the schema" in (result.warning or "")
 
 
+def test_rate_limits_are_retried_after_a_pause_and_errors_explain_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pauses: list[float] = []
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("lora_factory.assistant.http_gateway.time.monotonic", lambda: clock["now"])
+
+    def fake_sleep(seconds: float) -> None:
+        pauses.append(seconds)
+        clock["now"] += max(seconds, 0.05)
+
+    monkeypatch.setattr("lora_factory.assistant.http_gateway.time.sleep", fake_sleep)
+    limited = _Transport(
+        [
+            HttpReply(429, b'{"error": {"message": "Rate limit reached for model"}}'),
+            _openai_reply(json.dumps(REVIEW_ANSWER)),
+        ]
+    )
+    result = _gateway(tmp_path, AssistantProvider.OPENAI, limited).review(
+        CodexTaskType.DATASET_REVIEW, {"x": 1}, allow_fallback=False
+    )
+    assert not result.audit.fallback_used
+    assert len(limited.calls) == 2
+    assert sum(pauses) >= 1.0  # waited before retrying
+
+    missing_model = _Transport(
+        [
+            HttpReply(
+                404,
+                b'{"error": {"message": "The model gpt-x does not exist for '
+                b'key sk-abcdef1234567"}}',
+            )
+        ]
+    )
+    with pytest.raises(CodexCallError) as raised:
+        _gateway(tmp_path, AssistantProvider.OPENAI, missing_model).review(
+            CodexTaskType.DATASET_REVIEW, {"x": 1}, allow_fallback=False
+        )
+    assert len(missing_model.calls) == 1  # 404 is not retried
+    message = str(raised.value)
+    assert "HTTP 404" in message and "does not exist" in message
+    assert "sk-abcdef1234567" not in message and "[redacted]" in message
+
+
+def test_image_upload_off_is_a_choice_even_when_ai_is_required(tmp_path: Path) -> None:
+    image = _prepared(tmp_path, "asset-a.jpg")
+    transport = _Transport([])
+    result = _gateway(tmp_path, AssistantProvider.OPENAI, transport, send_images=False).review(
+        CodexTaskType.DATASET_REFINEMENT,
+        _refinement_payload(image),
+        images=(image,),
+        allow_fallback=False,
+    )
+    assert transport.calls == []
+    assert result.audit.fallback_used
+    assert "local rules were used" in (result.warning or "")
+
+
 def test_cancellation_stops_before_calling(tmp_path: Path) -> None:
     token = CancellationToken()
     token.cancel()

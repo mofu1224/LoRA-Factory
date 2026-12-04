@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent, QPalette
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -42,7 +42,11 @@ _PRESET_ROLE = Qt.ItemDataRole.UserRole
 
 
 def count_images(paths: Iterable[Path]) -> int:
-    """Count supported images in files and (top-level) folders without decoding them."""
+    """Count supported images in files and folders (subfolders included) without decoding.
+
+    Quick Start imports dropped folders recursively, so the count matches what
+    the pipeline will see.
+    """
 
     total = 0
     for path in paths:
@@ -52,8 +56,8 @@ def count_images(paths: Iterable[Path]) -> int:
             try:
                 total += sum(
                     1
-                    for child in path.iterdir()
-                    if child.is_file() and child.suffix.lower() in IMAGE_SUFFIXES
+                    for child in path.rglob("*")
+                    if child.suffix.lower() in IMAGE_SUFFIXES and child.is_file()
                 )
             except OSError:
                 continue
@@ -174,7 +178,9 @@ class QuickStartView(QWidget):
         drop_title.setObjectName("dropZoneTitle")
         drop_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         drop_layout.addWidget(drop_title)
-        drop_hint = QLabel("PNG, JPEG or WEBP. Originals are copied and never changed.")
+        drop_hint = QLabel(
+            "PNG, JPEG or WEBP, subfolders included. Originals are copied and never changed."
+        )
         drop_hint.setProperty("role", "muted")
         drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         drop_layout.addWidget(drop_hint)
@@ -270,6 +276,9 @@ class QuickStartView(QWidget):
                 group = group_label
                 header = QListWidgetItem(group_label.upper())
                 header.setFlags(Qt.ItemFlag.NoItemFlags)
+                header_font = header.font()
+                header_font.setBold(True)
+                header.setFont(header_font)
                 self.preset_list.addItem(header)
             missing = int(value.get("missing_bytes", 0) or 0)
             state = "Downloaded" if missing == 0 else f"Downloads {_gib(missing)}"
@@ -466,12 +475,20 @@ class QuickStartView(QWidget):
             "flow": "flow matching",
         }.get(str(preset.get("prediction", "")), str(preset.get("prediction", "")))
         card = str(preset.get("model_card_url", ""))
+        # Rich-text link colours are fixed when the text is set, so take the current
+        # theme's text colour explicitly (re-rendered on every theme change).
+        link_color = self.preset_details.palette().color(QPalette.ColorRole.WindowText).name()
         self.preset_details.setText(
             f"<b>{preset.get('label', '')}</b> — {str(preset.get('family', '')).upper()}, "
             f"{prediction}, {download}<br>{preset.get('summary', '')}<br>"
             f"License: {preset.get('license_name', '')}"
-            + (f' · <a href="{card}">model card</a>' if card else "")
+            + (f' · <a href="{card}" style="color:{link_color}">model card</a>' if card else "")
         )
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() in {QEvent.Type.PaletteChange, QEvent.Type.StyleChange}:
+            self._preset_changed()
 
     def _refresh_summary(self, *_args: object) -> None:
         if not self._paths:

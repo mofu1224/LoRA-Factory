@@ -7,6 +7,7 @@ Other diffusion layouts are still recognised so the user gets a precise
 from __future__ import annotations
 
 import json
+import re
 import struct
 from itertools import pairwise
 from pathlib import Path
@@ -29,12 +30,13 @@ _DIFFUSION_PREFIXES = ("model.diffusion_model.", "diffusion_model.", "net.", "mo
 
 # Lineage hints shown to the user.  They never change how a model is trained;
 # the tensor layout decides the family.
-_LINEAGE_HINTS: tuple[tuple[str, str], ...] = (
-    ("noobai", "NoobAI-XL"),
-    ("illustrious", "Illustrious-XL"),
-    ("pony", "Pony Diffusion"),
-    ("animagine", "Animagine XL"),
-    ("anima", "Anima"),
+_LINEAGE_HINTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"noobai"), "NoobAI-XL"),
+    (re.compile(r"illustrious"), "Illustrious-XL"),
+    (re.compile(r"pony"), "Pony Diffusion"),
+    (re.compile(r"animagine"), "Animagine XL"),
+    # "anima" must not match inside "animagine".
+    (re.compile(r"anima(?!gine)"), "Anima"),
 )
 _V_PREDICTION_VALUES = {"v", "v_prediction", "v-prediction", "vpred", "v_pred", "v-pred"}
 _V_PREDICTION_NAME_HINTS = ("vpred", "v-pred", "v_pred", "v-prediction", "v_prediction")
@@ -238,7 +240,7 @@ def inspect_base_model(path: Path, *, compute_hash: bool = True) -> ModelInspect
     embedded_vae = any(key.startswith(("first_stage_model.", "vae.")) for key in lowered_keys)
     metadata_text = " ".join([path.stem, *metadata.keys(), *metadata.values()]).lower()
     lineage = tuple(
-        dict.fromkeys(label for marker, label in _LINEAGE_HINTS if marker in metadata_text)
+        dict.fromkeys(label for marker, label in _LINEAGE_HINTS if marker.search(metadata_text))
     )
     possible_illustrious = "illustrious" in metadata_text
     prediction = _prediction_type(metadata)

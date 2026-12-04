@@ -12,12 +12,13 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from lora_factory.config.models import ModelComponents
 from lora_factory.core.cancellation import CancellationToken
@@ -231,34 +232,67 @@ class ModelStore:
                 for block in iter(lambda: existing.read(self._chunk), b""):
                     digest.update(block)
         if offset < file.size:
-            with self._transport(file.url, self._headers(offset), self._timeout) as response:
-                status = int(getattr(response, "status", 200))
-                if status not in {200, 206}:
-                    raise ModelDownloadError(f"{file.filename}: HTTP {status}")
-                if offset and status == 200:
-                    # The server ignored Range; start over instead of appending twice.
-                    offset = 0
-                    digest = hashlib.sha256()
-                mode = "ab" if offset else "wb"
-                done = offset
-                report(done)
-                with part.open(mode) as stream:
-                    for block in _chunks(response, self._chunk):
-                        cancellation.raise_if_cancelled()
-                        stream.write(block)
-                        digest.update(block)
-                        done += len(block)
-                        if done > file.size:
-                            break
-                        report(done)
+            try:
+                digest, offset = self._fetch(file, part, offset, digest, cancellation, report)
+            except urllib.error.HTTPError as error:
+                hint = (
+                    " (this model needs a Hugging Face login: set HF_TOKEN)"
+                    if error.code in {401, 403}
+                    else ""
+                )
+                raise ModelDownloadError(
+                    f"{file.filename}: the server answered HTTP {error.code}{hint}"
+                ) from error
+            except OSError as error:
+                raise ModelDownloadError(
+                    f"{file.filename}: network error ({type(error).__name__}); start again to "
+                    "resume from the downloaded part"
+                ) from error
         size = part.stat().st_size
+        if size < file.size:
+            # The connection ended early; keep the part so the next start resumes it.
+            raise ModelDownloadError(
+                f"{file.filename}: the download stopped at {size / 1024**3:.2f} of "
+                f"{file.size / 1024**3:.2f} GiB; start again to resume"
+            )
         if size != file.size or digest.hexdigest() != file.sha256:
             part.unlink(missing_ok=True)
             raise ModelDownloadError(
                 f"{file.filename} failed verification (size {size} / expected {file.size}); "
-                "the partial file was removed, start again to re-download it"
+                "the damaged file was removed, start again to re-download it"
             )
         os.replace(part, target)
+
+    def _fetch(
+        self,
+        file: RemoteFile,
+        part: Path,
+        offset: int,
+        digest: Any,
+        cancellation: CancellationToken,
+        report: Callable[[int], None],
+    ) -> tuple[Any, int]:
+        with self._transport(file.url, self._headers(offset), self._timeout) as response:
+            status = int(getattr(response, "status", 200))
+            if status not in {200, 206}:
+                raise ModelDownloadError(f"{file.filename}: HTTP {status}")
+            if offset and status == 200:
+                # The server ignored Range; start over instead of appending twice.
+                offset = 0
+                digest = hashlib.sha256()
+            mode = "ab" if offset else "wb"
+            done = offset
+            report(done)
+            with part.open(mode) as stream:
+                for block in _chunks(response, self._chunk):
+                    cancellation.raise_if_cancelled()
+                    stream.write(block)
+                    digest.update(block)
+                    done += len(block)
+                    if done > file.size:
+                        break
+                    report(done)
+        return digest, offset
 
 
 def _chunks(response: DownloadResponse, size: int) -> Iterator[bytes]:

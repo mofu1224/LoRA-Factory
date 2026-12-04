@@ -77,6 +77,7 @@ from lora_factory.codex.runtime import CodexRuntimeAdapter
 from lora_factory.codex.schemas import CodexTaskType, DatasetRefinementResponse
 from lora_factory.config.loader import dump_yaml_mapping, load_yaml_mapping
 from lora_factory.config.models import (
+    AdvancedOverrides,
     AppSettings,
     AssistantProvider,
     AssistantSettings,
@@ -587,6 +588,12 @@ class LoRAFactoryController:
                 char if char.isalnum() or char in " _-" else "_" for char in stem
             ).strip(" ._")
             base = cleaned[:60] or "LoRA"
+        try:
+            base = ProjectDraft(project_id=base, lora_name=base).lora_name
+        except ValueError:
+            if requested:
+                raise
+            base = "LoRA"  # e.g. a folder named CON or one ending in a dot
         candidate = base
         counter = 2
         while self.projects.layout_for(candidate).root.exists():
@@ -654,6 +661,8 @@ class LoRAFactoryController:
             output_root=self.projects.layout_for(name).output_model,
             backend_mode=request.backend_mode,
             quality_mode=request.quality_mode,
+            # A dropped folder means "every image in it", subfolders included.
+            advanced=AdvancedOverrides(recursive_import=True),
             model_family=preset.family,
             prediction_type=(preset.prediction if preset.family is ModelFamily.SDXL else None),
             model_components=resolved.components,

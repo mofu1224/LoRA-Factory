@@ -146,6 +146,18 @@ def test_illustrious_lineage_and_metadata_v_prediction(tmp_path: Path) -> None:
     assert "Illustrious-XL" in inspection.lineage
 
 
+def test_animagine_is_not_mistaken_for_anima_lineage(tmp_path: Path) -> None:
+    animagine = inspect_base_model(
+        _checkpoint(tmp_path / "animagine-xl-4.0.safetensors", SDXL_KEYS), compute_hash=False
+    )
+    anima = inspect_base_model(
+        _checkpoint(tmp_path / "anima-base-v1.0.safetensors", ANIMA_KEYS), compute_hash=False
+    )
+
+    assert animagine.lineage == ("Animagine XL",)
+    assert anima.lineage == ("Anima",)
+
+
 def test_unknown_layout_names_the_supported_scope(tmp_path: Path) -> None:
     inspection = inspect_base_model(
         _checkpoint(tmp_path / "unknown.safetensors", ("some.weight",)), compute_hash=False
