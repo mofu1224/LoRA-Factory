@@ -73,6 +73,7 @@ class MainWindow(QMainWindow):
         self._models_thread: QThread | None = None
         self._models_worker: ApplicationActionWorker | None = None
         self._pending_models_request: dict[str, Any] | None = None
+        self._models_closed = False
         self._pending_refinement_project_id = ""
         self._recent_values: list[dict[str, Any]] = []
         self.setWindowTitle("LoRA Factory")
@@ -550,6 +551,8 @@ class MainWindow(QMainWindow):
         if not callable(method):
             panel.set_models_failed("this build cannot list models")
             return
+        if self._models_closed:
+            return  # never start a thread on a closed window
         if self._models_thread is not None:
             self._pending_models_request = dict(values)  # run the latest after this one
             return
@@ -1170,6 +1173,9 @@ class MainWindow(QMainWindow):
         return button
 
     def closeEvent(self, event: Any) -> None:
+        # A queued listing would otherwise start a new thread after this window closed;
+        # Qt aborts the process when a window is destroyed with that thread running.
+        self._pending_models_request = None
         if self._models_thread is not None and not self._models_thread.wait(5000):
             # Destroying a running QThread aborts the process; the listing is bounded.
             event.ignore()
@@ -1195,4 +1201,5 @@ class MainWindow(QMainWindow):
                     "Pipeline is still stopping safely; close again after it reaches a boundary."
                 )
                 return
+        self._models_closed = True
         event.accept()

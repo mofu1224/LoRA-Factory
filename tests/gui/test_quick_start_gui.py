@@ -482,3 +482,34 @@ def test_assistant_panel_saves_provider_key_and_tests_connection(qtbot: Any) -> 
     assert not panel.test_button.isEnabled()
     panel.provider.setCurrentIndex(panel.provider.findData("ollama"))
     assert panel.test_button.isEnabled()
+    qtbot.waitUntil(lambda: _idle(window), timeout=5000)
+
+
+def test_closing_the_window_never_starts_a_queued_model_listing(qtbot: Any) -> None:
+    """A listing queued behind a running one must not start after the window closed.
+
+    Qt aborts the whole process when a window is destroyed while a child QThread runs.
+    """
+
+    release = threading.Event()
+    calls: list[str] = []
+
+    class SlowModels(QuickController):
+        def assistant_models(self, values: Mapping[str, Any]) -> Mapping[str, Any]:
+            calls.append(str(values.get("provider")))
+            release.wait(5)
+            return {"models": [], "efforts": [], "default_effort": "", "source": "test"}
+
+    window = MainWindow(SlowModels())  # type: ignore[arg-type]
+    qtbot.addWidget(window)
+    window._list_assistant_models({"provider": "claude_cli"})
+    window._list_assistant_models({"provider": "ollama"})  # queued behind the first
+    assert window._pending_models_request is not None
+
+    release.set()
+    window.close()
+    qtbot.wait(200)  # let the queued thread-finished slot run
+
+    assert calls == ["claude_cli"]
+    assert window._models_thread is None
+    assert window._pending_models_request is None
