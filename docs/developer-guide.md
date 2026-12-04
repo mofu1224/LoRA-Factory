@@ -8,7 +8,7 @@
 - Git
 - CUDA Toolkit 13.1 host baseline
 
-Factory dependencyはrepository-local `.venv`へだけinstallします。
+Factory dependencyはrepository-local `.venv`へだけinstallします。開発用のtest/lint道具も含めて同期します。
 
 ```powershell
 .\scripts\bootstrap.ps1
@@ -16,22 +16,42 @@ Factory dependencyはrepository-local `.venv`へだけinstallします。
 
 lockfileを更新する意図があるときだけ`uv lock`を実行してください。通常の再現実行は`--frozen`を使います。
 
+## Distribution
+
+ビルド済みの実行ファイルやGitHub Releaseは作りません。利用者はrepositoryをcloneし、`LoRA-Factory.cmd`でsourceから起動します。
+
+`LoRA-Factory.cmd`は`scripts\launch.ps1`（Windows PowerShell 5.1で動くASCIIのscript）を呼び、次を行います。
+
+1. pin済みの`uv`を`tools\uv\`へ取得し、sizeとSHA-256を検証して`toolchain.json`を書きます。値は`src/lora_factory/runtime/toolchain.py`の`UV_PIN`と同じで、`tests/unit/test_source_launcher.py`が一致を検査します。
+2. `UV_PYTHON_PREFERENCE=only-managed`、`UV_PYTHON_INSTALL_DIR=python\`、`UV_CACHE_DIR=cache\uv\`で`uv sync --frozen --no-dev --inexact --python 3.12`を実行します。PATH上のPythonやuser profileは使いません。`--inexact`なので、開発用に入れたpackageは消しません。folderを移動して`.venv`の基底Pythonが見つからなくなった場合は、uvが`.venv`を作り直します。
+3. 引数なしでは`.venv\Scripts\pythonw.exe -m lora_factory`をconsoleなしで起動し、5秒以内に異常終了しないことを確認します。
+
+| 引数 | 動作 |
+| --- | --- |
+| なし（ダブルクリック） | 準備してGUIを起動。失敗時だけ理由を表示して`pause` |
+| `--setup` | 準備だけ。終了コードを返す |
+| `--gui` | 準備してGUIを起動。待機しない |
+| `--console` | 準備して`python.exe -m lora_factory`を前面で実行（traceback確認用） |
+| その他 | 準備を`--quiet`で行い、`.venv\Scripts\lora-factory.exe`へ引数をそのまま渡して終了コードを返す |
+
+CIの`source-launcher` jobは、clean checkoutで`LoRA-Factory.cmd --setup`、PySide6のimport、`LoRA-Factory.cmd fake-e2e`を実行します。
+
 ## Launch
 
 ```powershell
 # consoleなし
-.\scripts\run_dev.ps1
+.\LoRA-Factory.cmd
 
 # traceback/log確認用
-.\scripts\run_dev.ps1 -Console
+.\LoRA-Factory.cmd --console
 
-# 同等のforeground entry point
+# 開発用環境での同等のforeground entry point
 uv run --frozen lora-factory-gui
 ```
 
 GUI main threadは重処理を行いません。headless ApplicationControllerをQt workerから呼び、GUIはevent payloadだけを表示します。
 
-name-onlyの`Add Project`は`application_root()/Project/<name>`へdraft `project.yaml`、dataset manifest、`input-Image`、`output-model`、`base-model`を含むcanonical directory tree、初期化済みSQLiteを作ります。frozen時の`application_root()`は`sys.executable`の親、開発時はrepository rootです。full `ProjectConfig`は`Create LoRA`時に同じdraftをatomicに置き換えます。
+name-onlyの`Add Project`は`application_root()/Project/<name>`へdraft `project.yaml`、dataset manifest、`input-Image`、`output-model`、`base-model`を含むcanonical directory tree、初期化済みSQLiteを作ります。`application_root()`はrepository rootです。full `ProjectConfig`は`Create LoRA`時に同じdraftをatomicに置き換えます。
 
 ## Quality gates
 
@@ -103,20 +123,6 @@ managed runtime構築後、Character minimumを満たす8枚以上のtiny datase
 
 Planning直前には選択されたtraining GPU上で副作用のないBatch Probeを行います。候補batchを大きい順に試し、実free VRAMと32 MiBのbounded CUDA allocationを観測してからplanを確定します。probeはtrainerを起動せず、checkpointやoptimizer stateを作りません。WD14とCLIP helperはbatch OOM時に失敗tensorを解放してbatchを半減し、成功batch sizeをGPU・model revision単位で再利用します。複数GPU時はtagging、reference/generated embedding、samplingをselected pool内でshardまたはrotateし、1つのtraining attempt自体は1 GPUへleaseします。
 
-## Windows build
-
-```powershell
-.\scripts\build_windows.ps1
-```
-
-scriptはbuild extraをlockfile通りに同期し、PyInstaller specからwindowed one-dir appを作ります。出力は`dist\windows-<timestamp>\LoRA Factory\`です。指定labelが既に存在すると上書きせず失敗します。
-
-```powershell
-.\scripts\build_windows.ps1 -BuildLabel local-test-001
-```
-
-build後に`LoRA Factory.exe`、README、LICENSE、THIRD_PARTY_NOTICES、`licenses\`とexecutable SHA-256を確認します。`licenses\`にはembedded CPythonとbundled Python distributionsの実license/noticeおよびversion metadataが出力されます。さらに`_internal\backend-manifest.json`、`_internal\runtime-lock.txt`、preset、Codex schema、`_internal\src\lora_factory\runtime_scripts\wd14_infer.py`、`clip_embed.py`が存在することを確認します。PyTorch、CUDA runtime、WD14/CLIP model重み、sd-scripts checkoutはexeへ埋め込みません。初回Setupでversioned managed runtimeを別途installします。
-
 ## Pin update procedure
 
 1. official release/documentationとlicenseを確認する。
@@ -137,5 +143,5 @@ CUDA 13.1 host baselineとwheel runtime labelが一致するだけではcompatib
 - GPUはUUIDで選び、process起動直前にindex解決する。
 - source treeからRuntime Codexを起動しない。
 - dirty worktreeの無関係な変更をreset、format、stageしない。
-- build/output/model copyで既存fileを上書きしない。
+- output/model copyで既存fileを上書きしない。
 - GitHubへpushするのは明示依頼がある場合だけにする。

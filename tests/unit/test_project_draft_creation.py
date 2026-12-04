@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -50,11 +49,8 @@ def test_default_controller_adds_name_only_project_under_portable_project_root(
     assert again["created"] is False
 
 
-def test_frozen_application_root_is_the_executable_directory(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
-    executable = tmp_path / "LoRA Factory" / "LoRA Factory.exe"
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(sys, "executable", str(executable))
+def test_application_root_is_the_repository_checkout() -> None:
+    root = application_service.application_root()
 
-    assert application_service.application_root() == executable.parent.resolve(strict=False)
+    assert root == application_service.repository_root()
+    assert (root / "pyproject.toml").is_file()

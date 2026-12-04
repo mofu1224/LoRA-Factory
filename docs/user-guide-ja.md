@@ -2,23 +2,11 @@
 
 ## 1. 起動
 
-GitHub ReleasesのWindows ZIPを使う場合は、ZIPとSHA-256 fileをdownloadしてhashを確認し、展開後の`LoRA Factory.exe`を起動します。初回起動時にpin留めした固定版の`uv`と`git`をアプリフォルダー内`tools\`へ取得し、SHA-256を検証してから使用します。PATH上の`uv`や`git`は不要です。Microsoft Visual C++ランタイム（x64）が未導入なら、起動前に同梱の`install_vcredist.cmd`を実行してください。設定、モデルキャッシュ、学習環境、生成物はすべてアプリフォルダー内に保存されます。
+リポジトリをcloneし、フォルダー直下の`LoRA-Factory.cmd`をダブルクリックします。ビルド済みの実行ファイルは配布していません。初回だけ、pin留めした固定版の`uv`をフォルダー内`tools\uv\`へ取得してSHA-256を検証し、`uv`がPython 3.12を`python\`へ、`uv.lock`どおりの依存パッケージを`.venv\`へ導入してからGUIを開きます。2回目以降は確認だけですぐに開き、`git pull`後は変わった依存だけを入れ替えます。PATH上のPythonや`uv`は不要です。Setupの`Repair`では固定版の`git`も`tools\`へ取得します。設定、モデルキャッシュ、学習環境、生成物はすべてクローンしたフォルダー内に保存されます。
 
 AIによる確認は任意機能です。接続先はSettingsの「AI assistant」で、CLI経由（Codex〈既定〉、Claude Code、Antigravity `agy`。そのPCにinstallされているものだけ）、API経由（OpenAI、Anthropic、Google Gemini、OpenRouter、任意のOpenAI互換API）、ローカル（Ollama、LM Studio）、なしから選び、ModelとEffortも一覧から選べます（[10. AIの接続先](#10-aiの接続先)）。Codex CLIを使う場合だけ[Codex CLI公式ドキュメント](https://learn.chatgpt.com/docs/codex/cli)に従ってCLIをinstallし、PowerShellで`codex`を実行して`Sign in with ChatGPT`を選びます。未設定でも他の機能は動作します。
 
-source checkoutから起動する場合だけ、初回にPowerShellで次を実行します。
-
-```powershell
-.\scripts\bootstrap.ps1
-```
-
-通常起動は次です。黒いconsole windowは常駐しません。
-
-```powershell
-.\scripts\run_dev.ps1
-```
-
-開発中のerrorを確認したい場合は`.\scripts\run_dev.ps1 -Console`を使います。
+黒いconsole windowは準備が終わると閉じ、GUIの起動中は常駐しません。起動に失敗した場合は理由を表示してキー入力を待ちます。errorの詳細を確認したい場合は、コマンドプロンプトで`LoRA-Factory.cmd --console`を実行します。準備だけ行う場合は`LoRA-Factory.cmd --setup`、コマンドライン版は`LoRA-Factory.cmd doctor`のように引数を付けて実行します（引数付きでは入力を待たずに終了コードを返します）。
 
 画面上部に作業の順番（Setup → Quick start → Project → Dataset → Training → Result）とSettings、テーマ切替ボタンが並びます。Setupが`READY`なら、起動時は`Quick start`画面が開きます（再開できるprojectがある場合はProject画面）。テーマ切替はクリックまたはEnter／Spaceで操作でき、選んだライト／ダークは`data\settings.json`に保存されて次回起動時も使われます。保存に失敗した場合は元のテーマへ戻して通知します。左側のProjects欄では、All／Running／Done／Resumeで一覧を絞り込めます。起動直後のSetup確認とGPU検出はbackgroundで行うため、ウィンドウはすぐに表示されます。
 
@@ -79,7 +67,7 @@ LoRA名、Trigger Word、GPU、Quality modeは任意で指定できます。GPU�
 7. GPU Pool: 使用を許可するGPU UUIDだけをcheck。選択していないGPUは使いません。
 8. Output: 完成folderの親directory。
 
-開発版の`Project`はrepository直下、完成版は`LoRA Factory.exe`と同じdirectoryにあります。`Add Project`は同名projectに対して安全に再実行でき、既存fileを上書きしません。残りの項目を入力して`Create LoRA`を押すと、そのprojectへ設定を保存して学習を開始します。
+`Project`はクローンしたフォルダー直下にあります。`Add Project`は同名projectに対して安全に再実行でき、既存fileを上書きしません。残りの項目を入力して`Create LoRA`を押すと、そのprojectへ設定を保存して学習を開始します。
 
 元画像は変更されません。LoRA Factoryはhashを確認してproject内のimmutable Raw Storeへcopyし、その後の加工はworking copyにだけ行います。
 
@@ -133,13 +121,14 @@ SettingsへA1111、Forge、ComfyUIのrootまたはLoRA folderを登録するとC
 
 ## 9. 困ったとき
 
-- Setupが赤い: `.\scripts\run_dev.ps1 -Console`で起動し、表示された具体的なcheckを確認します。
-- modelが拒否される: Project Editorの「Detected」欄で判定結果を確認します。対象はSDXL（Illustrious系を含む）とAnimaだけで、他の系統と未知の構成は対象外です。CLIでは`uv run lora-factory inspect-model <path>`で系統・prediction・警告を診断できます。
+- Setupが赤い: `LoRA-Factory.cmd --console`で起動し、表示された具体的なcheckを確認します。
+- `LoRA-Factory.cmd`の初回準備が失敗する: インターネット接続と空き容量を確認して、もう一度起動します。取得済みの分は再利用されます。
+- modelが拒否される: Project Editorの「Detected」欄で判定結果を確認します。対象はSDXL（Illustrious系を含む）とAnimaだけで、他の系統と未知の構成は対象外です。CLIでは`LoRA-Factory.cmd inspect-model <path>`で系統・prediction・警告を診断できます。
 - VRAMが足りない: Animaでは空きVRAMに応じてtransformer blockのCPU退避（`--blocks_to_swap`）を自動で使います。空き約6 GiB未満だと開始前に停止します。
 - プリセットのダウンロードが止まった・失敗した: 通信が途中で切れた場合も`.part`を残すため、もう一度開始すると続きから取得します。hashが合わない場合はfileを削除して最初から取得し直します。空き容量不足は開始前に必要量を表示します。HTTP 401/403はアクセス制限付きmodelなので`HF_TOKEN`を設定します。
 - AIの接続先がHTTP 429（利用制限）や5xxを返す: 1秒、2秒と待ってから再試行します。404（モデルIDの誤りなど）は再試行せず、サービスの説明文をSettingsとwarningに表示します（APIキーらしい文字列は伏せます）。
 - GPUが見つからない: NVIDIA driverと`nvidia-smi`を確認し、再起動後にSetupを再実行します。
-- runtimeがNOT READY: Setupの「Managed Training Runtime」で`Repair`を押し、PyTorch/ONNX/sd-scripts各行の具体的な結果を確認します。開発者向けの同等診断は`uv run lora-factory doctor --deep --strict`です。
+- runtimeがNOT READY: Setupの「Managed Training Runtime」で`Repair`を押し、PyTorch/ONNX/sd-scripts各行の具体的な結果を確認します。同等の診断は`LoRA-Factory.cmd doctor --deep --strict`です。
 - disk不足: project outputとmanaged runtimeを合わせ、十分な空き容量があるdriveを選びます。
 - AIの接続先が利用できない（Codex未ログイン、APIキー未設定、ローカルサーバー停止など）: AUTOのDataset画像refinementはtimeout・不正応答を元tagへ戻し、warningとauditを残して自動継続します。REVIEWまたは意味tagを満たせない入力は`AWAITING_REVIEW`で確認してください。Dataset以外のreviewはfallback許可時に決定論的reviewへ移ります。認証fileやAPI keyをprojectへcopyしません。
 - Codex候補が3件未満: AUTOでは候補がなくても安定したローカルトークンを自動生成して進みます。REVIEWでは正常な`AWAITING_REVIEW`で停止してTrigger Wordの手入力を求めます。入力を検証・保存した後、同じrunをResumeします。
@@ -167,7 +156,7 @@ Settingsの「AI assistant」でProviderを選びます。同じサービスで�
 
 ### CLIの検出
 
-配布版では、CLIはそのPCにinstallされている場合だけ選べます。見つからないCLIは「— not installed」と表示されて選べません（PATH上の`.exe`を探します）。PATHにない場所へinstallした場合は、CLIを選んで`CLI path`に`.exe`の場所を入力します。`.cmd`などのscript経由の起動は安全のため使いません。
+CLIはそのPCにinstallされている場合だけ選べます。見つからないCLIは「— not installed」と表示されて選べません（PATH上の`.exe`を探します）。PATHにない場所へinstallした場合は、CLIを選んで`CLI path`に`.exe`の場所を入力します。`.cmd`などのscript経由の起動は安全のため使いません。
 
 ### Modelと Effort
 

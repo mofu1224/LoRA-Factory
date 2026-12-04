@@ -1,37 +1,29 @@
-"""Location-independent application paths for the portable distribution.
+"""Location-independent application paths for the portable source checkout.
 
 Every writable location is derived from :func:`application_root`, so a copied or
-renamed distribution keeps all of its state inside its own folder.  The paths
-never consult ``LOCALAPPDATA``, ``APPDATA`` or the user profile.
+renamed checkout keeps all of its state inside its own folder.  The paths never
+consult ``LOCALAPPDATA``, ``APPDATA`` or the user profile.
 """
 
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 
 
 def repository_root() -> Path:
-    """Return the directory that holds the packaged data files."""
+    """Return the checkout that holds the source and data files."""
 
-    if bool(getattr(sys, "frozen", False)):
-        bundle_root = getattr(sys, "_MEIPASS", None)
-        if isinstance(bundle_root, str):
-            return Path(bundle_root).resolve(strict=True)
     return Path(__file__).resolve().parents[3]
 
 
 def application_root() -> Path:
     """Return the folder that owns the portable runtime and user data.
 
-    In a frozen build this is the directory that contains the executable, which
-    is the folder a user copies to move the application.  From a source
-    checkout it is the repository root.
+    LoRA Factory runs from its cloned repository, so this is the repository root:
+    the folder a user copies to move the application.
     """
 
-    if bool(getattr(sys, "frozen", False)):
-        return Path(sys.executable).resolve().parent
     return repository_root()
 
 

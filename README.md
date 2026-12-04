@@ -31,46 +31,69 @@ Google Gemini、OpenRouter、任意のOpenAI互換API）、ローカル（Ollama
 
 ---
 
-## 使い方（ダウンロードからLoRA完成まで）
+## 使い方（クローンからLoRA完成まで）
 
-以下はGitHub ReleasesからWindows版ZIPをダウンロードした利用者向けの手順です。
-PythonはZIPに含まれ、uvとGitは初回Setupでアプリフォルダー内に導入されます。
-公開ZIPはWindows側のMicrosoft Visual C++ランタイム（x64）を使用します。未導入の場合は
-同梱の`install_vcredist.cmd`を実行してください。この操作には管理者権限が必要です。
-PyTorch、sd-scripts、WD14、CLIPはアプリ本体に同梱せず、初回Setupでアプリフォルダー内の
+LoRA Factoryはビルド済みの実行ファイルを配布していません。リポジトリをクローンし、
+同梱の`LoRA-Factory.cmd`でソースコードから起動します。
+初回起動時に、固定版の`uv`（SHA-256を検証）、Python 3.12、依存パッケージをクローンしたフォルダー内へ
+自動で導入します。PyTorch、sd-scripts、WD14、CLIPはその後の初回Setupでフォルダー内の
 管理ランタイムへ導入します（初回のみインターネット接続と約15 GiBの空き容量が必要）。
-設定、モデルキャッシュ、学習環境、生成物はすべてアプリフォルダー内に保存されるため、
+設定、モデルキャッシュ、学習環境、生成物はすべてクローンしたフォルダー内に保存されるため、
 フォルダーを丸ごとコピーすれば別の場所や別のPCでも同じ手順で利用できます。
 
 ### 1) 事前に用意するもの
 
 - Windows 11 (x64)
+- Git（クローンに使います。GitHubの`Code` → `Download ZIP`で取得する場合は不要）
 - 学習に使えるNVIDIA GPUと最新のNVIDIAドライバー
 - 画像を保存するドライブの空き容量
-- Managed Training Runtime用に約15 GiB以上の空き容量
+- Python環境と依存パッケージ用に約2 GiB、Managed Training Runtime用に約15 GiB以上の空き容量
 - ベースモデル: Quick startのプリセットなら自動でダウンロードします（SDXL系は約7 GB、Animaは付属ファイル込みで約5.6 GB）。手持ちの`.safetensors`を使う場合は上表の系統のもの（AnimaはQwen3 text encoderとQwen-Image VAEも必要）
 - 学習対象の画像（Characterは8枚以上、Styleは16枚以上を推奨）
-- 初回Setupで固定版ツールとランタイムを取得するためのインターネット接続
+- 初回起動とSetupで固定版ツール・Python・ランタイムを取得するためのインターネット接続
 - ベースモデル・画像・生成物を利用する権利と各モデルのライセンス確認
 
-Python、Git、uv、Codex CLIの事前インストールは不要です。AIの接続先にAPIを使う場合だけ、そのサービスのAPIキーを用意します。
+Python、uv、Codex CLIの事前インストールは不要です。AIの接続先にAPIを使う場合だけ、そのサービスのAPIキーを用意します。
 
-### 2) ZIPをダウンロードする
+### 2) クローンする
 
-[リリース一覧](https://github.com/mofu1224/LoRA-Factory/releases)で対象バージョンの **Assets** を開き、ソースコードではなくWindows版ZIPを選びます。`.sha256` が添付されている場合は、展開前に `Get-FileHash -Algorithm SHA256 <ZIPのパス>` の結果と照合してください。
+書き込みできる任意のフォルダーで実行します。パスに空白や日本語を含んでいても構いません。
 
-### 3) 展開して起動する
+```powershell
+git clone https://github.com/mofu1224/LoRA-Factory.git
+```
 
-1. 検証済みのZIPを任意の作業フォルダーへ展開します。`LoRA Factory.exe`をZIPの中から直接起動しないでください。
-2. 展開先の`LoRA Factory.exe`を起動します。
+### 3) 起動する
 
-パスに空白や日本語を含む、書き込み可能なフォルダーに展開してください。
+クローンしたフォルダーの`LoRA-Factory.cmd`をダブルクリックします。
 
-### 4) 初回起動時に固定版ツールを準備する
+初回だけ黒い画面で次の準備が進み、終わるとGUIが開いて黒い画面は閉じます（回線により数分）。
 
-初回起動またはSetupの`Repair`で、アプリはpin留めした固定版の`uv`と`git`を公式リリースから
-アプリフォルダー内の`tools\`へ取得し、SHA-256を検証してから使用します。PATH上の`uv`や`git`は
-必要ありません。取得できたツールは次回以降そのまま再利用されます。
+1. 固定版の`uv`を公式リリースから`tools\uv\`へ取得し、サイズとSHA-256を検証します。
+2. `uv`がPython 3.12を`python\`へ、`uv.lock`どおりの依存パッケージを`.venv\`へ導入します。
+
+2回目以降は確認だけで、すぐにGUIが開きます。起動に失敗した場合は、黒い画面に理由を表示して
+キー入力を待ちます。PATH上のPythonや`uv`は使わず、ユーザーフォルダーにも何も導入しません。
+
+| 実行方法 | 動作 |
+| --- | --- |
+| `LoRA-Factory.cmd`（ダブルクリック） | 必要なら準備してからGUIを起動 |
+| `LoRA-Factory.cmd --setup` | 準備だけ行う |
+| `LoRA-Factory.cmd --gui` | GUIを起動（失敗しても入力を待たない） |
+| `LoRA-Factory.cmd --console` | GUIをこの画面で起動し、エラーを表示したままにする |
+| `LoRA-Factory.cmd doctor` など | コマンドライン版`lora-factory`を実行し、終了コードを返す |
+
+### 4) 更新する
+
+```powershell
+git pull
+```
+
+次に`LoRA-Factory.cmd`を起動したとき、変わった依存パッケージだけが自動で入れ替わります。
+設定・モデル・学習環境・プロジェクトはGitの管理外なので、更新しても残ります。
+
+アプリはSetupの`Repair`で、固定版の`git`も公式リリースから`tools\`へ取得してSHA-256を検証します。
+PATH上の`git`は必要ありません。
 
 #### AIの接続先を選ぶ（任意）
 
@@ -104,13 +127,13 @@ Runtime CodexによるDatasetのCaption / Tag refinementでは、採用された
 
 ### 5) 初回起動とSetup
 
-1. 展開先の`LoRA Factory.exe`を起動します。
+1. `LoRA-Factory.cmd`を起動します。
 2. Setup画面で各チェックの詳細を確認します。
 3. 初回は「Managed Training Runtime」の`Repair`を押します。
 4. ダウンロードとインストールが完了するまで待ちます。PyTorch、ONNX Runtime、固定版sd-scripts、WD14モデル、CLIP画像embeddingモデルが管理ランタイムへ導入されます。
 5. NVIDIA GPUの検出とdeep probeが完了し、Runtimeが`READY`になることを確認します。
 
-Setupでは、アプリ内Python 3.12、アプリが`tools\`へ導入するuvとGit、任意のCodex CLIと認証、NVIDIAドライバー/NVML/GPU、Managed Training Runtime、PyTorch、ONNX CUDA、sd-scriptsを確認します。学習中に使用するGPUは、後でGPU UUIDを選択して明示的に許可します。
+Setupでは、フォルダー内のPython 3.12、`tools\`へ導入したuvとGit、任意のCodex CLIと認証、NVIDIAドライバー/NVML/GPU、Managed Training Runtime、PyTorch、ONNX CUDA、sd-scriptsを確認します。学習中に使用するGPUは、後でGPU UUIDを選択して明示的に許可します。
 
 ### 6) Quick startで学習する（おすすめ）
 
@@ -174,14 +197,15 @@ SettingsでAUTOMATIC1111、Forge、ComfyUIのrootまたはLoRAフォルダーを
 
 ### 10) よくある問題
 
-- QtWidgetsやDLLのエラーで起動できない: 同梱の`install_vcredist.cmd`でx64ランタイムを導入または修復してから、もう一度起動してください。
+- `LoRA-Factory.cmd`の初回準備が失敗する: インターネット接続と空き容量を確認して、もう一度起動します。取得済みの分は再利用されます。社内プロキシなどでGitHubやPyPIへ接続できない環境では準備できません。
+- GUIが開かずにすぐ終わる: コマンドプロンプトで`LoRA-Factory.cmd --console`を実行すると、エラーの内容がそのまま表示されます。
 
 - Setupの`uv`または`Git`が赤い: Setupの`Repair`を実行し、初回の固定版ツール取得に必要なインターネット接続を確認します。取得後はアプリフォルダー内の`tools\`から使用され、PATH上のインストールは不要です。
 - Codexが赤い: 任意機能です。利用する場合は`codex login status`を実行し、未ログインなら`codex`から`Sign in with ChatGPT`を実行します。AUTOではDatasetのtimeout・不正応答を元tagへ戻して自動継続します。明示的REVIEWまたは意味tagを満たせない入力はDataset Reviewで確認してください。Dataset以外のCodex reviewは、フォールバック許可時に決定論的reviewへ移行できます。
 - Managed Training Runtimeが`NOT READY`: Setupの`Repair`を再実行し、約15 GiB以上の空き容量とインターネット接続を確認します。
-- アプリフォルダーを移動・改名した: 設定や管理ランタイムの絶対パスが変わるため、Setupで`Managed Training Runtime`の`Repair`を実行します。ダウンロード済みのsd-scriptsとモデルは再利用され、Python環境だけが現在の場所に合わせて再構築されます。
+- アプリフォルダーを移動・改名した: `LoRA-Factory.cmd`がアプリの`.venv\`を自動で作り直します。そのうえで、管理ランタイムの絶対パスが変わるため、Setupで`Managed Training Runtime`の`Repair`を実行します。ダウンロード済みのsd-scriptsとモデルは再利用され、Python環境だけが現在の場所に合わせて再構築されます。
 - GPUが見つからない: NVIDIAドライバーを更新し、`nvidia-smi`が成功することを確認してからアプリを再起動します。
-- `Application Services`やDLLエラー: まずWindowsを再起動します。解消しない場合のみ、同梱の`install_vcredist.cmd`を任意で実行します。
+- `Application Services`やDLLエラー: まずWindowsを再起動します。解消しない場合は、`.venv\`フォルダーを削除してから`LoRA-Factory.cmd`を起動し、依存パッケージを入れ直します。
 - ベースモデルが拒否される: 「Detected」欄または`lora-factory inspect-model`で系統を確認します。対象はSDXL（Illustrious系を含む）とAnimaだけで、SD 1.x/2.x・SD3・FLUX.1・Chroma・Lumina・未知の構成は対象外です。付属ファイルの不足とモデルのライセンスも確認してください。
 - プリセットのダウンロードが失敗する: インターネット接続と`models\`のあるドライブの空き容量を確認し、もう一度開始すると続きから再開します。ハッシュ不一致のファイルは自動で削除され、次回最初から取得し直します。
 - AIの接続先が赤い: Settingsの「AI assistant」でモデルIDとAPIキー（または環境変数）を確認し、`Test connection`を押します。使えない間もローカルの規則で学習は続きます。
@@ -190,14 +214,16 @@ SettingsでAUTOMATIC1111、Forge、ComfyUIのrootまたはLoRAフォルダーを
 
 詳しい画面仕様、Datasetルール、cancel/resume、診断方法は[日本語ユーザーガイド](./docs/user-guide-ja.md)を参照してください。
 
-### 11) 開発者（ソース実行）
+### 11) 開発者
+
+テストやlintの道具も入れる場合は、PATH上の`uv`で開発用の依存を含めて同期します。
 
 ```powershell
 .\scripts\bootstrap.ps1
-.\scripts\run_dev.ps1
+uv run --frozen lora-factory-gui
 ```
 
-必要に応じて `-Console` を付けてコンソール表示付きで起動します。
+詳しくは[開発者ガイド](./docs/developer-guide.md)を参照してください。
 
 ---
 
@@ -213,68 +239,48 @@ SettingsでAUTOMATIC1111、Forge、ComfyUIのrootまたはLoRAフォルダーを
 
 ## ポータブル構成
 
-アプリフォルダーは次の構成を持ちます。初回起動後に生成されるものは、いずれもアプリフォルダー
-直下に作られ、PC本体のユーザー領域（`%LOCALAPPDATA%`など）は使いません。
+クローンしたフォルダーがそのままアプリフォルダーです。初回起動後に生成されるものは、いずれも
+このフォルダー直下に作られ（Gitの管理外）、PC本体のユーザー領域（`%LOCALAPPDATA%`など）は使いません。
 
 ```text
-LoRA Factory/           配布物（ZIPを展開したフォルダー）
-├─ LoRA Factory.exe     実行ファイル
-├─ _internal/           アプリ本体、アプリ内Python、Qt
-├─ tools/               初回起動時に取得する固定版 uv / git（初回のみ通信）
+LoRA-Factory/           クローンしたフォルダー
+├─ LoRA-Factory.cmd     起動用スクリプト（ダブルクリック）
+├─ src/ ほか            ソースコード（Gitで管理）
+├─ .venv/               アプリのPython環境（初回起動時）
+├─ python/              uvが管理するPython 3.12本体（初回起動時）
+├─ tools/               固定版 uv（初回起動時）/ git（Setup）
 ├─ data/                settings.json、codex-scratch、secrets（暗号化APIキー）
 ├─ models/              Quick startでダウンロードしたベースモデル
 ├─ runtime/             Managed Training Runtime（PyTorch/sd-scripts/WD14/CLIP、初回Setup）
 ├─ cache/               uv/Hugging Face/PyTorch のキャッシュ
-├─ python/              uvが管理するPython本体
 └─ Project/             作成したLoRAプロジェクト
 ```
 
 フォルダーを丸ごとコピーすれば、別の場所や別のPCでも設定と学習環境を保ったまま利用できます。
-同じ絶対パス以外へ移動した場合は、Setupの`Repair`でPython環境だけを現在の場所に合わせて
-再構築します（ダウンロード済みのsd-scriptsとモデルは再利用）。
+同じ絶対パス以外へ移動した場合は、`LoRA-Factory.cmd`が`.venv\`を、Setupの`Repair`が学習用の
+Python環境を、それぞれ現在の場所に合わせて再構築します（ダウンロード済みのsd-scriptsとモデルは再利用）。
 
-初回に通信が必要なのは次の3つです。いずれも検証済みの固定版を取得します。
+初回に通信が必要なのは次の4つです。いずれも検証済みの固定版を取得します。
 
-1. 初回起動時の`uv`と`git`（アプリフォルダー内`tools\`へ、SHA-256検証つき）
-2. 初回SetupのManaged Training Runtime（約15 GiBをアプリフォルダー内`runtime\`へ）
-3. Quick startで初めて選んだベースモデルのプリセット（アプリフォルダー内`models\`へ、SHA-256検証つき）
+1. 初回起動時の`uv`（`tools\uv\`へ、SHA-256検証つき）、Python 3.12と`uv.lock`どおりの依存パッケージ
+2. 初回Setupの`git`（`tools\`へ、SHA-256検証つき）
+3. 初回SetupのManaged Training Runtime（約15 GiBを`runtime\`へ）
+4. Quick startで初めて選んだベースモデルのプリセット（`models\`へ、SHA-256検証つき）
 
 これとは別に、AIの接続先にクラウドのAPIを選んだ場合は、学習のたびにそのAPIへ通信します。
 
-固定版のバージョンとハッシュは`src/lora_factory/runtime/toolchain.py`と`backend-manifest.json`で
-管理しています。
+固定版のバージョンとハッシュは`src/lora_factory/runtime/toolchain.py`（`scripts/launch.ps1`も同じ値）と
+`backend-manifest.json`で管理しています。
 
 ---
 
 ## 主なチェックコマンド
 
 ```powershell
-uv run --frozen lora-factory doctor
-uv run --frozen lora-factory fake-e2e
-uv run --frozen lora-factory inspect-model "D:\Models\base.safetensors"
+.\LoRA-Factory.cmd doctor
+.\LoRA-Factory.cmd fake-e2e
+.\LoRA-Factory.cmd inspect-model "D:\Models\base.safetensors"
 ```
-
----
-
-## リリースとビルド
-
-```powershell
-.\scripts\build_windows.ps1
-```
-
-既定のポータブルビルドは、Microsoft Visual C++ランタイムDLLとアプリ内CPythonを
-アプリフォルダーへ同梱し、ビルド時に両方の存在を検証します。Windowsのユーザー領域や
-システムへの導入なしで起動できます。
-
-GitHub Releases用のビルドは、標準のVC++ランタイムDLLを同梱しない次のモードで作成します。
-
-```powershell
-.\scripts\build_windows.ps1 -SystemVcRuntime
-```
-
-`dist\windows-<timestamp>\LoRA Factory\` に one-dir 版を出力します。  
-`licenses\`、QtのLGPL/GPL全文、Qt配布手順、Microsoft Visual C++ランタイム通知を
-同梱します。配布前に `THIRD_PARTY_NOTICES.md` と `licenses\` を確認してください。
 
 ---
 
@@ -288,5 +294,5 @@ GitHub Releases用のビルドは、標準のVC++ランタイムDLLを同梱し�
 
 本体は [MIT License](./LICENSE) です。
 
-PySide6/Qt、CPython、PyInstaller、各Pythonパッケージ、Microsoft Visual C++ランタイム、
-CUDA、モデル、ユーザーが選択するベースモデルはそれぞれの条件に従います。
+PySide6/Qt、CPython、各Pythonパッケージ、CUDA、モデル、ユーザーが選択するベースモデルは
+それぞれの条件に従います。これらは本リポジトリに含めず、利用者のPCへ各配布元から取得します。

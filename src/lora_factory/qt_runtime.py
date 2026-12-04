@@ -36,21 +36,13 @@ def _source_pyside_directory() -> Path | None:
     return Path(locations[0]).resolve()
 
 
-def _pyside_directory() -> tuple[Path | None, Path | None]:
-    """Return the PySide6 and package root directories for the current launcher."""
-
-    if getattr(sys, "frozen", False):
-        meipass = getattr(sys, "_MEIPASS", None)
-        if not meipass:
-            return None, None
-        bundle_root = Path(os.fspath(meipass)).resolve()
-        pyside_directory = bundle_root / "PySide6"
-        return (pyside_directory if pyside_directory.is_dir() else None, bundle_root)
+def _pyside_directory() -> Path | None:
+    """Return the installed PySide6 package directory."""
 
     source_pyside_directory = _source_pyside_directory()
     if source_pyside_directory is None or not source_pyside_directory.is_dir():
-        return None, None
-    return source_pyside_directory, None
+        return None
+    return source_pyside_directory
 
 
 def _prepend_path(directories: tuple[Path, ...]) -> None:
@@ -138,7 +130,7 @@ def prepare_qt_runtime() -> tuple[Path, ...]:
     if sys.platform != "win32":
         return ()
 
-    pyside_directory, bundle_root = _pyside_directory()
+    pyside_directory = _pyside_directory()
     if pyside_directory is None:
         return ()
 
@@ -146,8 +138,6 @@ def prepare_qt_runtime() -> tuple[Path, ...]:
     shiboken_directory = pyside_directory.parent / "shiboken6"
     if shiboken_directory.is_dir():
         candidates.append(shiboken_directory)
-    if bundle_root is not None:
-        candidates.append(bundle_root)
 
     directories: list[Path] = []
     known: set[str] = set()

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -96,16 +95,13 @@ def test_inspect_model_cli_emits_machine_readable_json(tmp_path: Path) -> None:
     assert payload["compatibility"] == "compatible"
 
 
-def test_repository_root_uses_pyinstaller_bundle_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    bundle = tmp_path / "_internal"
-    bundle.mkdir()
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
+def test_repository_root_is_the_source_checkout() -> None:
+    root = repository_root()
 
-    assert repository_root() == bundle.resolve()
-    assert default_preset_path(PresetKind.CHARACTER) == bundle / "presets" / "character.yaml"
+    assert (root / "pyproject.toml").is_file()
+    assert (root / "LoRA-Factory.cmd").is_file()
+    assert default_preset_path(PresetKind.CHARACTER) == root / "presets" / "character.yaml"
+    assert default_preset_path(PresetKind.CHARACTER).is_file()
 
 
 def test_style_fake_e2e_rejects_too_few_images_before_creating_workspace(

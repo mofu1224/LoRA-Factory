@@ -47,7 +47,6 @@ tagger = [
   "huggingface-hub>=0.34,<2",
   "onnxruntime-gpu>=1.22,<2",
 ]
-build = ["pyinstaller>=6.14,<7"]
 dev = [
   "hypothesis>=6.136,<7",
   "mypy>=1.17,<2",
@@ -69,7 +68,7 @@ packages = ["src/lora_factory"]
 
 [tool.hatch.build.targets.sdist]
 include = [
-  "/src", "/tests", "/docs", "/licenses", "/packaging", "/presets", "/schemas", "/scripts",
+  "/src", "/tests", "/docs", "/presets", "/schemas", "/scripts", "/LoRA-Factory.cmd",
   "/alembic.ini", "/backend-manifest.json", "/runtime-lock.txt", "/uv.lock",
   "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md", "/SUPPORT.md", "/THIRD_PARTY_NOTICES.md",
 ]

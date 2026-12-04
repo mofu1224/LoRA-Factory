@@ -17,7 +17,7 @@ def _fake_pyside_tree(tmp_path: Path) -> tuple[Path, Path]:
     return pyside, shiboken
 
 
-def test_prepare_qt_runtime_pins_frozen_bundle_before_external_path(
+def test_prepare_qt_runtime_pins_pyside_before_external_path(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
@@ -27,8 +27,11 @@ def test_prepare_qt_runtime_pins_frozen_bundle_before_external_path(
     handles: list[str] = []
     preloaded: list[str] = []
     monkeypatch.setattr(qt_runtime.sys, "platform", "win32")
-    monkeypatch.setattr(qt_runtime.sys, "frozen", True, raising=False)
-    monkeypatch.setattr(qt_runtime.sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.setattr(
+        qt_runtime.importlib.util,
+        "find_spec",
+        lambda _name: SimpleNamespace(submodule_search_locations=[str(pyside)]),
+    )
     monkeypatch.setattr(
         qt_runtime.os,
         "add_dll_directory",
@@ -45,29 +48,27 @@ def test_prepare_qt_runtime_pins_frozen_bundle_before_external_path(
 
     directories = qt_runtime.prepare_qt_runtime()
 
-    assert directories == (pyside.resolve(), shiboken.resolve(), tmp_path.resolve())
+    assert directories == (pyside.resolve(), shiboken.resolve())
     assert handles == [str(path) for path in directories]
     assert preloaded == [
-        str(pyside / "Qt6Core.dll"),
-        str(pyside / "Qt6Gui.dll"),
-        str(pyside / "Qt6Widgets.dll"),
+        str(pyside.resolve() / "Qt6Core.dll"),
+        str(pyside.resolve() / "Qt6Gui.dll"),
+        str(pyside.resolve() / "Qt6Widgets.dll"),
     ]
-    assert qt_runtime.os.environ["PATH"].split(os.pathsep)[:3] == [
+    assert qt_runtime.os.environ["PATH"].split(os.pathsep)[:2] == [
         str(path) for path in directories
     ]
-    assert qt_runtime.os.environ["QT_PLUGIN_PATH"] == str(pyside / "plugins")
-    assert qt_runtime.os.environ["QML2_IMPORT_PATH"] == str(pyside / "qml")
+    assert qt_runtime.os.environ["QT_PLUGIN_PATH"] == str(pyside.resolve() / "plugins")
+    assert qt_runtime.os.environ["QML2_IMPORT_PATH"] == str(pyside.resolve() / "qml")
 
 
-def test_prepare_qt_runtime_resolves_source_package_without_frozen_paths(
+def test_prepare_qt_runtime_resolves_installed_package(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
     pyside, shiboken = _fake_pyside_tree(tmp_path)
     handles: list[str] = []
     monkeypatch.setattr(qt_runtime.sys, "platform", "win32")
-    monkeypatch.setattr(qt_runtime.sys, "frozen", False, raising=False)
-    monkeypatch.delattr(qt_runtime.sys, "_MEIPASS", raising=False)
     monkeypatch.setattr(
         qt_runtime.importlib.util,
         "find_spec",
