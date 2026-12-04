@@ -123,7 +123,8 @@ from lora_factory.gpu.discovery import bind_gpu_for_child, discover_nvidia_gpus
 from lora_factory.gpu.execution import lease_selected_gpu
 from lora_factory.gpu.models import GpuBinding, GpuDevice, GpuTaskKind
 from lora_factory.gpu.scheduler import SelectedGpuScheduler
-from lora_factory.model.inspector import inspect_sdxl_safetensors
+from lora_factory.model.families import COMPONENT_LABELS, ModelFamily, family_spec
+from lora_factory.model.inspector import ModelInspectionError, inspect_base_model
 from lora_factory.packaging.destinations import copy_without_overwrite
 from lora_factory.packaging.finalizer import (
     CheckpointCandidate,
@@ -140,7 +141,7 @@ from lora_factory.runtime.doctor import inspect_runtime
 from lora_factory.runtime.installer import ManagedRuntimeInstaller
 from lora_factory.runtime.manager import RuntimeManager
 from lora_factory.runtime.validation_record import RuntimeValidationRecord, ValidationStatus
-from lora_factory.sampling.backend import SamplerBackend, SampleRequest
+from lora_factory.sampling.backend import SamplerBackend, SampleRequest, SampleResult
 from lora_factory.sampling.fake_backend import FakeSampler
 from lora_factory.sampling.grid import render_grid
 from lora_factory.sampling.prompts import BenchmarkPrompt, load_benchmark_prompts
@@ -163,7 +164,14 @@ from lora_factory.training.dataset_toml import (
     write_dataset_configs,
 )
 from lora_factory.training.fake_backend import FakeTrainingBackend
-from lora_factory.training.planner import plan_training, plan_validation_split
+from lora_factory.training.planner import (
+    ModelSelection,
+    TrainingPlanningError,
+    missing_components,
+    plan_training,
+    plan_validation_split,
+    select_model,
+)
 from lora_factory.training.profiles import load_preset_profile
 from lora_factory.training.recovery import RecoveryDecision, next_recovery
 from lora_factory.training.resume import prepare_training_attempt, training_request_fingerprint
@@ -312,14 +320,33 @@ def _safe_output_directory(root: Path, name: str) -> Path:
 
 
 def _training_vram_estimate_mb(plan: TrainingPlan) -> int:
-    """Return a conservative scheduler reservation for one SDXL training process."""
+    """Return a conservative scheduler reservation for one training process."""
 
     return estimate_training_vram_mb(
         resolution=plan.resolution,
         batch_size=plan.batch_size,
         network_dim=plan.network_dim,
         precision=plan.precision,
+        model_family=plan.model_family,
+        blocks_to_swap=plan.blocks_to_swap,
+        fp8_base=plan.fp8_base,
     )
+
+
+def _link_or_copy(source: Path, destination: Path) -> None:
+    """Materialize a read-only training input without duplicating its bytes.
+
+    Training and validation folders only read the derived working PNGs, so a
+    hard link is equivalent to a copy while saving disk space and I/O; copying
+    remains the fallback for filesystems or volumes that cannot link.
+    """
+
+    if destination.exists():
+        destination.unlink()
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copy2(source, destination)
 
 
 _RESUMABLE_RUN_STATUSES = frozenset(
@@ -522,6 +549,13 @@ class LoRAFactoryController:
             _settings_path(),
             self.settings.model_dump(mode="json"),
         )
+
+    def save_ui_theme(self, theme: str) -> None:
+        """Persist the GUI theme in the portable settings file."""
+
+        updated = AppSettings.model_validate({**self.settings.model_dump(), "ui_theme": theme})
+        write_json_atomic(_settings_path(), updated.model_dump(mode="json"))
+        self.settings = updated
 
     def repair_setup(self, check_name: str) -> None:
         if check_name != "Managed Training Runtime":
@@ -2821,6 +2855,7 @@ class LoRAFactoryController:
             profile,
             has_class_token=caption_info["class_token"] is not None,
             available_optimizers=("AdamW8bit", "AdamW"),
+            model=self._model_selection(context),
         )
         for review_item in review_items:
             review_item["bucket"] = format_assigned_bucket(
@@ -2892,6 +2927,24 @@ class LoRAFactoryController:
             raise ValueError("Run snapshot dataset_overrides must contain an object")
         return {str(key): dict(value) for key, value in payload.items() if isinstance(value, dict)}
 
+    @staticmethod
+    def _model_selection(context: PipelineContext) -> ModelSelection:
+        """Resolve the base-model family from a header-only read (no full-file hash).
+
+        The preflight stage remains the hard gate; an unreadable model here keeps
+        the historical SDXL planning default unless the project names a family.
+        """
+
+        try:
+            inspection = inspect_base_model(context.config.base_model, compute_hash=False)
+        except (ModelInspectionError, OSError):
+            if context.config.model_family is None:
+                return ModelSelection()
+            return select_model(context.config, None)
+        if inspection.family is None and context.config.model_family is None:
+            return ModelSelection()
+        return select_model(context.config, inspection)
+
     def _gpu_capabilities(
         self, selected: Sequence[str], *, fake: bool
     ) -> tuple[GpuCapability, ...]:
@@ -2956,6 +3009,9 @@ class LoRAFactoryController:
             precision=preliminary_plan.precision,
             candidate_batch_sizes=candidates,
             work_directory=work_directory,
+            model_family=preliminary_plan.model_family,
+            blocks_to_swap=preliminary_plan.blocks_to_swap,
+            fp8_base=preliminary_plan.fp8_base,
         )
         lease_record: dict[str, Any] | None = None
         if context.config.backend_mode is BackendMode.FAKE:
@@ -3022,6 +3078,7 @@ class LoRAFactoryController:
             context.config.selected_gpu_uuids,
             fake=context.config.backend_mode is BackendMode.FAKE,
         )
+        model_selection = self._model_selection(context)
         preliminary_plan = plan_training(
             context.config,
             statistics,
@@ -3029,6 +3086,7 @@ class LoRAFactoryController:
             profile,
             has_class_token=caption_info["class_token"] is not None,
             available_optimizers=("AdamW8bit", "AdamW"),
+            model=model_selection,
         )
         if int(review_output.get("bucket_resolution", 0)) != preliminary_plan.resolution:
             raise RuntimeError("Dataset Review bucket resolution differs from Planning")
@@ -3045,6 +3103,7 @@ class LoRAFactoryController:
             has_class_token=caption_info["class_token"] is not None,
             available_optimizers=("AdamW8bit", "AdamW"),
             batch_probe_result=batch_probe_result,
+            model=model_selection,
         )
         train_dir = context.layout.dataset / "training"
         validation_dir = context.layout.validation
@@ -3062,11 +3121,11 @@ class LoRAFactoryController:
             source = context.layout.working / f"{asset_id}.png"
             destination = target_dir / source.name
             if not destination.exists():
-                shutil.copy2(source, destination)
+                _link_or_copy(source, destination)
             caption_path = destination.with_suffix(".txt")
             caption_path.write_text(str(captions[asset_id]).strip() + "\n", encoding="utf-8")
             combined_image = all_dir / source.name
-            shutil.copy2(source, combined_image)
+            _link_or_copy(source, combined_image)
             combined_image.with_suffix(".txt").write_text(
                 str(captions[asset_id]).strip() + "\n", encoding="utf-8"
             )
@@ -3270,17 +3329,28 @@ class LoRAFactoryController:
         }
 
     def _preflight_stage(self, context: PipelineContext) -> dict[str, Any]:
-        inspection = inspect_sdxl_safetensors(context.config.base_model)
-        if not inspection.is_sdxl:
-            raise ValueError("The selected base model is not structurally SDXL compatible")
+        inspection = inspect_base_model(context.config.base_model)
+        if not inspection.supported:
+            raise ValueError(
+                "The selected base model is not a supported SD 1.x, SDXL, SD3, FLUX.1, Chroma, "
+                "Lumina 2 or Anima checkpoint: " + "; ".join(inspection.warnings)
+            )
+        try:
+            selection = select_model(context.config, inspection)
+        except TrainingPlanningError as exc:
+            raise ValueError(str(exc)) from exc
+        missing = missing_components(context.config, selection, inspection)
+        if missing:
+            labels = ", ".join(COMPONENT_LABELS[role] for role in missing)
+            raise ValueError(f"{selection.spec.label} training also needs: {labels}")
+        plan = TrainingPlan.model_validate(_stage_output(context, PipelineStage.PLANNING)["plan"])
+        if plan.model_family is not selection.family:
+            raise RuntimeError("Planning used another base-model family than the preflight check")
         validation: dict[str, Any] | None = None
         if context.config.backend_mode is BackendMode.REAL:
             if not self.runtime.installed() or not self.runtime.source_matches_manifest():
                 raise RuntimeError("Managed training runtime is absent or its source pin differs")
             context.cancellation.raise_if_cancelled()
-            plan = TrainingPlan.model_validate(
-                _stage_output(context, PipelineStage.PLANNING)["plan"]
-            )
             devices = discover_nvidia_gpus()
             binding = bind_gpu_for_child(
                 plan.training_gpu_uuid,
@@ -3291,6 +3361,7 @@ class LoRAFactoryController:
                 python_executable=self.runtime.layout.python,
                 binding=binding,
                 sd_scripts_root=self.runtime.layout.sd_scripts,
+                sd_scripts_module=family_spec(plan.model_family).doctor_module,
             )
             record = RuntimeValidationRecord.from_doctor_report(
                 str(self.runtime.manifest["profile_id"]), report
@@ -3550,6 +3621,7 @@ class LoRAFactoryController:
                         plan=plan,
                         seed=42,
                         resume_state=attempt.resume_state,
+                        model_components=context.config.model_components,
                     )
                     ApplicationArtifactStore(
                         Database(context.layout.database)
@@ -3722,6 +3794,10 @@ class LoRAFactoryController:
             binding=binding,
             precision=plan.precision,
             cancellation=context.cancellation,
+            model_family=plan.model_family,
+            v_parameterization=plan.v_parameterization,
+            zero_terminal_snr=plan.zero_terminal_snr,
+            components=context.config.model_components,
         )
 
     @contextmanager
@@ -3761,51 +3837,71 @@ class LoRAFactoryController:
         total: int,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
-        for checkpoint in checkpoint_subset:
-            for weight in weights:
-                for seed in seeds:
-                    for prompt in prompt_subset:
-                        if len(results) >= self.settings.max_sample_images_per_pass:
-                            return results
-                        context.cancellation.raise_if_cancelled()
-                        request = SampleRequest(
-                            checkpoint_id=str(checkpoint["checkpoint_id"]),
-                            checkpoint_path=Path(str(checkpoint["path"])),
-                            base_model_path=context.config.base_model,
-                            prompt_id=prompt.id,
-                            prompt=prompt.prompt.replace("{trigger}", context.config.trigger_token),
-                            negative_prompt=prompt.negative_prompt,
-                            seed=seed,
-                            weight=weight,
-                            width=512 if context.config.backend_mode is BackendMode.FAKE else 768,
-                            height=512 if context.config.backend_mode is BackendMode.FAKE else 768,
-                            steps=8 if context.config.backend_mode is BackendMode.FAKE else 24,
-                        )
-                        result = sampler.sample(request, output)
-                        results.append(result.model_dump(mode="json"))
-                        completed = len(results)
-                        context.events.publish(
-                            PipelineEvent(
-                                event_type="sampling_progress",
-                                stage=(
-                                    PipelineStage.SCREENING.value
-                                    if pass_number == 1
-                                    else PipelineStage.WEIGHT_SWEEP.value
-                                    if pass_number == 2
-                                    else PipelineStage.MULTI_SEED_VALIDATION.value
-                                ),
-                                message=f"Generated sample {completed}/{total}",
-                                progress=completed / total,
-                                details=progress_details(
-                                    context,
-                                    interval_seconds=self.settings.telemetry_interval_seconds,
-                                    current_task="SAMPLING",
-                                    images_current=completed,
-                                    images_total=total,
-                                    active_gpu_uuid=sampling_gpu_uuid,
-                                ),
-                            )
-                        )
+        fake = context.config.backend_mode is BackendMode.FAKE
+        plan = TrainingPlan.model_validate(_stage_output(context, PipelineStage.TRAINING)["plan"])
+        spec = family_spec(plan.model_family)
+        size = 512 if fake or spec.family is ModelFamily.SD1 else 768
+        requests = [
+            SampleRequest(
+                checkpoint_id=str(checkpoint["checkpoint_id"]),
+                checkpoint_path=Path(str(checkpoint["path"])),
+                base_model_path=context.config.base_model,
+                prompt_id=prompt.id,
+                prompt=prompt.prompt.replace("{trigger}", context.config.trigger_token),
+                negative_prompt=prompt.negative_prompt,
+                seed=seed,
+                weight=weight,
+                width=size,
+                height=size,
+                steps=8 if fake else spec.sample_steps,
+                cfg_scale=5.0 if fake else spec.sample_cfg,
+            )
+            for checkpoint in checkpoint_subset
+            for weight in weights
+            for seed in seeds
+            for prompt in prompt_subset
+        ][: self.settings.max_sample_images_per_pass]
+        stage = (
+            PipelineStage.SCREENING.value
+            if pass_number == 1
+            else PipelineStage.WEIGHT_SWEEP.value
+            if pass_number == 2
+            else PipelineStage.MULTI_SEED_VALIDATION.value
+        )
+
+        def record(result: SampleResult) -> None:
+            results.append(result.model_dump(mode="json"))
+            completed = len(results)
+            context.events.publish(
+                PipelineEvent(
+                    event_type="sampling_progress",
+                    stage=stage,
+                    message=f"Generated sample {completed}/{total}",
+                    progress=completed / total,
+                    details=progress_details(
+                        context,
+                        interval_seconds=self.settings.telemetry_interval_seconds,
+                        current_task="SAMPLING",
+                        images_current=completed,
+                        images_total=total,
+                        active_gpu_uuid=sampling_gpu_uuid,
+                    ),
+                )
+            )
+
+        sample_many = getattr(sampler, "sample_many", None)
+        # One sampler process per LoRA checkpoint keeps the base model loaded across
+        # every weight, seed, and prompt for that checkpoint.
+        for checkpoint_id in dict.fromkeys(request.checkpoint_id for request in requests):
+            context.cancellation.raise_if_cancelled()
+            group = [request for request in requests if request.checkpoint_id == checkpoint_id]
+            if callable(sample_many):
+                sample_many(group, output, record)
+            else:
+                for request in group:
+                    context.cancellation.raise_if_cancelled()
+                    record(sampler.sample(request, output))
+        context.cancellation.raise_if_cancelled()
         return results
 
     def _sampling_stage(self, context: PipelineContext, *, pass_number: int) -> dict[str, Any]:

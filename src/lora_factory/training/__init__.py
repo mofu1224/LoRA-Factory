@@ -17,10 +17,13 @@ from lora_factory.training.dataset_toml import (
     write_dataset_configs,
 )
 from lora_factory.training.planner import (
+    ModelSelection,
     TrainingPlanningError,
     ValidationSplitPlan,
+    missing_components,
     plan_training,
     plan_validation_split,
+    select_model,
     validation_count,
 )
 from lora_factory.training.profiles import PresetProfile, load_preset_profile
@@ -32,6 +35,7 @@ __all__ = [
     "BatchProbeResult",
     "DatasetConfigPaths",
     "FakeBatchProbe",
+    "ModelSelection",
     "PresetProfile",
     "TorchCudaBatchProbe",
     "TrainingCommand",
@@ -41,9 +45,11 @@ __all__ = [
     "descending_batch_candidates",
     "estimate_training_vram_mb",
     "load_preset_profile",
+    "missing_components",
     "plan_training",
     "plan_validation_split",
     "render_dataset_toml",
+    "select_model",
     "validation_count",
     "write_dataset_configs",
 ]

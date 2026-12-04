@@ -1,10 +1,11 @@
-"""Adaptive SDXL training and deterministic validation-split planner."""
+"""Adaptive multi-family training and deterministic validation-split planner."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Annotated, Literal
+from dataclasses import dataclass
+from typing import Annotated, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -14,7 +15,16 @@ from lora_factory.config.models import (
     PresetKind,
     ProjectConfig,
     TrainingPlan,
+    TrainingResolution,
 )
+from lora_factory.model.families import (
+    ComponentRole,
+    FamilySpec,
+    ModelFamily,
+    PredictionType,
+    family_spec,
+)
+from lora_factory.model.inspector import ModelInspection
 from lora_factory.training.batch_probe import BatchProbeResult
 from lora_factory.training.dataset_toml import sd_scripts_validation_partition
 from lora_factory.training.profiles import PresetProfile
@@ -53,43 +63,130 @@ def _select_gpu(project: ProjectConfig, capabilities: Sequence[GpuCapability]) -
     return max(candidates, key=lambda gpu: (gpu.free_vram_mb, gpu.total_vram_mb, -gpu.index))
 
 
+@dataclass(frozen=True, slots=True)
+class ModelSelection:
+    """Resolved family and prediction parameterization for one project."""
+
+    family: ModelFamily = ModelFamily.SDXL
+    prediction: PredictionType = PredictionType.EPSILON
+    zero_terminal_snr: bool = False
+
+    @property
+    def spec(self) -> FamilySpec:
+        return family_spec(self.family)
+
+
+_INTERCHANGEABLE_FAMILIES = frozenset({ModelFamily.FLUX, ModelFamily.CHROMA})
+
+
+def select_model(project: ProjectConfig, inspection: ModelInspection | None) -> ModelSelection:
+    """Combine header inspection with explicit project overrides.
+
+    The tensor layout is authoritative.  A user override may only fill in an
+    undetected family or switch between FLUX.1 and Chroma, which share layout.
+    """
+
+    detected = inspection.family if inspection is not None else None
+    family = project.model_family or detected
+    if family is None:
+        raise TrainingPlanningError(
+            "The base-model family could not be detected from its tensors; choose a supported "
+            "SD 1.x, SDXL, SD3, FLUX.1, Chroma, Lumina 2 or Anima checkpoint"
+        )
+    if (
+        detected is not None
+        and family is not detected
+        and {family, detected} != _INTERCHANGEABLE_FAMILIES
+    ):
+        raise TrainingPlanningError(
+            f"The checkpoint tensors look like {detected.value}, not {family.value}"
+        )
+    if family not in {ModelFamily.SD1, ModelFamily.SDXL}:
+        return ModelSelection(family=family, prediction=PredictionType.FLOW)
+    detected_v = inspection is not None and inspection.v_prediction
+    prediction = project.prediction_type or (
+        PredictionType.V_PREDICTION if detected_v else PredictionType.EPSILON
+    )
+    zero_terminal_snr = prediction is PredictionType.V_PREDICTION and (
+        inspection is None or inspection.zero_terminal_snr or project.prediction_type is not None
+    )
+    return ModelSelection(family=family, prediction=prediction, zero_terminal_snr=zero_terminal_snr)
+
+
+def missing_components(
+    project: ProjectConfig, selection: ModelSelection, inspection: ModelInspection | None
+) -> tuple[ComponentRole, ...]:
+    """Return required companion files that are neither embedded nor provided."""
+
+    embedded = set(inspection.embedded_components) if inspection is not None else set()
+    provided = project.model_components.provided()
+    return tuple(
+        role
+        for role in selection.spec.required_components
+        if role not in embedded and (role not in provided or not provided[role].is_file())
+    )
+
+
+_VALID_RESOLUTIONS = frozenset({512, 640, 768, 896, 1024})
+
+
+def _as_resolution(value: int) -> TrainingResolution:
+    if value not in _VALID_RESOLUTIONS:
+        raise TrainingPlanningError(f"Unsupported training resolution in profile: {value}")
+    return cast(TrainingResolution, value)
+
+
 def _auto_resolution(
     statistics: DatasetStatistics,
     gpu: GpuCapability,
     network_dim: int,
     candidates: Sequence[int],
-) -> Literal[768, 896, 1024]:
+    family: ModelFamily = ModelFamily.SDXL,
+) -> TrainingResolution:
     observed_short_side = statistics.short_side_p10 or statistics.short_side_median
-    if observed_short_side >= 960:
-        image_cap = 1024
-    elif observed_short_side >= 832:
-        image_cap = 896
+    if family is ModelFamily.SD1:
+        image_cap = (
+            768 if observed_short_side >= 704 else 640 if observed_short_side >= 576 else 512
+        )
+        vram_cap = 512 if gpu.free_vram_mb < 6 * 1024 else 640 if gpu.free_vram_mb < 8192 else 768
     else:
-        image_cap = 768
-    if gpu.free_vram_mb < 10 * 1024:
-        vram_cap = 768
-    elif gpu.free_vram_mb < 16 * 1024:
-        vram_cap = 896
-    else:
-        vram_cap = 1024
-    if network_dim >= 64 and vram_cap > 768:
-        vram_cap = 896
+        if observed_short_side >= 960:
+            image_cap = 1024
+        elif observed_short_side >= 832:
+            image_cap = 896
+        else:
+            image_cap = 768
+        if family is not ModelFamily.SDXL:
+            # Transformer families trade VRAM for block swapping instead of resolution.
+            vram_cap = 768 if gpu.free_vram_mb < 8 * 1024 else 1024
+        elif gpu.free_vram_mb < 10 * 1024:
+            vram_cap = 768
+        elif gpu.free_vram_mb < 16 * 1024:
+            vram_cap = 896
+        else:
+            vram_cap = 1024
+        if family is ModelFamily.SDXL and network_dim >= 64 and vram_cap > 768:
+            vram_cap = 896
     cap = min(image_cap, vram_cap)
     eligible = [value for value in candidates if value <= cap]
     if not eligible:
         raise TrainingPlanningError("Preset has no resolution compatible with dataset and GPU")
-    selected = max(eligible)
-    if selected == 768:
-        return 768
-    if selected == 896:
-        return 896
-    if selected == 1024:
-        return 1024
-    raise TrainingPlanningError(f"Unsupported training resolution in profile: {selected}")
+    return _as_resolution(max(eligible))
 
 
-def _auto_batch(resolution: int, free_vram_mb: int, network_dim: int) -> int:
+def _auto_batch(
+    resolution: int,
+    free_vram_mb: int,
+    network_dim: int,
+    family: ModelFamily = ModelFamily.SDXL,
+) -> int:
     rank_cost = 1 if network_dim <= 32 else 2
+    if family is ModelFamily.SD1:
+        batch = 4 if free_vram_mb >= 12 * 1024 else 2 if free_vram_mb >= 8 * 1024 else 1
+        return max(1, batch // rank_cost)
+    if family is not ModelFamily.SDXL:
+        # Large transformers: one image per step; effective batch comes from accumulation.
+        return 2 if free_vram_mb >= 40 * 1024 and resolution <= 768 else 1
     if resolution == 1024:
         batch = 2 if free_vram_mb >= 20 * 1024 else 1
     elif resolution == 896:
@@ -171,6 +268,7 @@ def plan_training(
     has_class_token: bool = False,
     available_optimizers: Sequence[str] = ("AdamW",),
     batch_probe_result: BatchProbeResult | None = None,
+    model: ModelSelection | None = None,
 ) -> TrainingPlan:
     """Resolve an adaptive, auditable plan while preserving every user override."""
 
@@ -181,9 +279,18 @@ def plan_training(
             f"{project.preset.value.title()} requires at least "
             f"{profile.quality_gate.hard_minimum} accepted images"
         )
+    selection = model or ModelSelection()
+    spec = selection.spec
+    family = selection.family
     gpu = _select_gpu(project, gpu_capabilities)
+    if gpu.free_vram_mb < spec.minimum_free_vram_mb:
+        raise TrainingPlanningError(
+            f"{spec.label} LoRA training needs at least "
+            f"{spec.minimum_free_vram_mb / 1024:.1f} GiB free VRAM even with block swapping; "
+            f"{gpu.name} reports {gpu.free_vram_mb / 1024:.1f} GiB"
+        )
     advanced = project.advanced
-    provenance: dict[str, str] = {}
+    provenance: dict[str, str] = {"model_family": "model_inspection"}
 
     network_dim = advanced.network_dim or profile.training.network_dim
     provenance["network_dim"] = (
@@ -196,8 +303,18 @@ def plan_training(
     if network_alpha > network_dim:
         raise TrainingPlanningError("network_alpha must not exceed network_dim")
 
+    candidates: Sequence[int] = (
+        profile.training.resolution_candidates
+        if family is ModelFamily.SDXL
+        else spec.resolution_candidates
+    )
+    if advanced.resolution is not None and advanced.resolution not in spec.resolution_candidates:
+        raise TrainingPlanningError(
+            f"{spec.label} supports training resolutions "
+            f"{', '.join(str(value) for value in sorted(spec.resolution_candidates))}"
+        )
     resolution = advanced.resolution or _auto_resolution(
-        statistics, gpu, network_dim, profile.training.resolution_candidates
+        statistics, gpu, network_dim, candidates, family
     )
     provenance["resolution"] = (
         _source(project, "resolution") if advanced.resolution is not None else "dataset_gpu_plan"
@@ -213,7 +330,7 @@ def plan_training(
         batch_size = batch_probe_result.selected_batch_size
         provenance["batch_size"] = f"batch_probe:{batch_probe_result.provider_version}"
     else:
-        batch_size = _auto_batch(resolution, gpu.free_vram_mb, network_dim)
+        batch_size = _auto_batch(resolution, gpu.free_vram_mb, network_dim, family)
         provenance["batch_size"] = "gpu_plan_pending_probe"
     gradient_accumulation = advanced.gradient_accumulation or max(1, math.ceil(4 / batch_size))
     provenance["gradient_accumulation"] = (
@@ -292,14 +409,37 @@ def plan_training(
     if precision == "bf16" and not gpu.bf16_supported:
         raise TrainingPlanningError("Selected GPU did not pass bf16 capability checks")
 
-    unet_lr = advanced.unet_lr or profile.training.unet_lr
+    unet_lr = advanced.unet_lr or spec.default_unet_lr or profile.training.unet_lr
     text_encoder_lr = advanced.text_encoder_lr or profile.training.text_encoder_lr
     provenance["unet_lr"] = (
-        _source(project, "unet_lr") if advanced.unet_lr is not None else "preset"
+        _source(project, "unet_lr")
+        if advanced.unet_lr is not None
+        else "model_family"
+        if spec.default_unet_lr is not None
+        else "preset"
     )
     provenance["text_encoder_lr"] = (
         _source(project, "text_encoder_lr") if advanced.text_encoder_lr is not None else "preset"
     )
+    # Memory plan: transformer families cache text-encoder outputs (unet-only LoRA),
+    # swap blocks when live VRAM is short, and use fp8 base weights where the
+    # pinned trainer supports it.  Latent caches go to disk for every real run so
+    # RAM stays flat and retries/resumes reuse them instead of re-encoding.
+    cache_text_encoder_outputs = (
+        spec.caches_text_encoder_outputs or profile.training.cache_text_encoder_outputs
+    )
+    train_text_encoder = spec.trains_text_encoder and not cache_text_encoder_outputs
+    blocks_to_swap = spec.blocks_to_swap(gpu.free_vram_mb)
+    fp8_base = spec.supports_fp8_base and gpu.free_vram_mb < spec.fp8_below_free_mb
+    if blocks_to_swap:
+        provenance["blocks_to_swap"] = "live_free_vram"
+    if fp8_base:
+        provenance["fp8_base"] = "live_free_vram"
+    v_parameterization = selection.prediction is PredictionType.V_PREDICTION
+    if v_parameterization and family not in {ModelFamily.SD1, ModelFamily.SDXL}:
+        raise TrainingPlanningError("v-prediction applies only to SD 1.x and SDXL checkpoints")
+    if v_parameterization:
+        provenance["v_parameterization"] = "model_inspection"
     estimated_disk_mb = max(
         256,
         profile.training.target_checkpoint_count * network_dim * 12
@@ -332,12 +472,17 @@ def plan_training(
         optimizer=optimizer,
         scheduler=profile.training.scheduler,
         precision=precision,
-        no_half_vae=precision == "fp16" and profile.training.no_half_vae_for_fp16,
-        sdpa=profile.training.sdpa,
+        no_half_vae=(
+            spec.supports_no_half_vae
+            and precision == "fp16"
+            and profile.training.no_half_vae_for_fp16
+        ),
+        sdpa=profile.training.sdpa and spec.supports_sdpa_flag,
         gradient_checkpointing=profile.training.gradient_checkpointing,
         cache_latents=profile.training.cache_latents,
-        cache_text_encoder_outputs=profile.training.cache_text_encoder_outputs,
-        shuffle_caption=profile.training.shuffle_caption,
+        cache_text_encoder_outputs=cache_text_encoder_outputs,
+        # sd-scripts rejects caption shuffling once text-encoder outputs are cached.
+        shuffle_caption=profile.training.shuffle_caption and not cache_text_encoder_outputs,
         keep_tokens=keep_tokens,
         validation_enabled=validation_images > 0,
         validation_image_count=validation_images,
@@ -345,4 +490,13 @@ def plan_training(
         training_gpu_uuid=gpu.uuid,
         estimated_disk_mb=estimated_disk_mb,
         provenance=provenance,
+        model_family=family,
+        v_parameterization=v_parameterization,
+        zero_terminal_snr=v_parameterization and selection.zero_terminal_snr,
+        train_text_encoder=train_text_encoder,
+        blocks_to_swap=blocks_to_swap,
+        fp8_base=fp8_base,
+        cache_latents_to_disk=profile.training.cache_latents,
+        cache_text_encoder_outputs_to_disk=cache_text_encoder_outputs,
+        max_data_loader_workers=2,
     )

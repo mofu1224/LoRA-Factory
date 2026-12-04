@@ -31,7 +31,12 @@ from lora_factory.config.models import (
 from lora_factory.core.cancellation import CancellationToken
 from lora_factory.gpu.discovery import bind_gpu_for_child
 from lora_factory.gpu.models import GpuDevice
-from lora_factory.model.inspector import ModelInspection, inspect_sdxl_safetensors
+from lora_factory.model.families import family_spec
+from lora_factory.model.inspector import (
+    ModelInspection,
+    inspect_base_model,
+    inspect_sdxl_safetensors,
+)
 from lora_factory.packaging.metadata import inspect_safetensors
 from lora_factory.runtime.doctor import RuntimeDoctorReport, inspect_runtime
 from lora_factory.runtime.installer import ManagedRuntimeInstaller
@@ -448,7 +453,14 @@ def install_runtime_command(
 
 @app.command("inspect-model")
 def inspect_model_command(
-    path: Annotated[Path, typer.Argument(help="SDXL/Illustrious .safetensors checkpoint.")],
+    path: Annotated[
+        Path,
+        typer.Argument(
+            help=(
+                "Base .safetensors checkpoint (SD 1.x, SDXL, SD3, FLUX.1, Chroma, Lumina 2, Anima)."
+            )
+        ),
+    ],
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit the complete inspection as JSON."),
@@ -456,7 +468,7 @@ def inspect_model_command(
 ) -> None:
     """Inspect only a bounded safetensors header; model tensors are not loaded."""
 
-    inspection: ModelInspection = inspect_sdxl_safetensors(path)
+    inspection: ModelInspection = inspect_base_model(path)
     if json_output:
         typer.echo(_json_dump(inspection))
         return
@@ -467,12 +479,18 @@ def inspect_model_command(
     table.add_row("SHA-256", inspection.sha256)
     table.add_row("Size", f"{inspection.file_size / 1024**3:.2f} GiB")
     table.add_row("Architecture", inspection.architecture_family)
+    table.add_row(
+        "Family",
+        family_spec(inspection.family).label if inspection.family is not None else "unsupported",
+    )
+    table.add_row("Prediction", inspection.resolved_prediction.value)
+    table.add_row("Lineage hints", ", ".join(inspection.lineage) or "none")
     table.add_row("SDXL", str(inspection.is_sdxl))
     table.add_row("Possible Illustrious", str(inspection.possible_illustrious))
     table.add_row("Compatibility", inspection.compatibility.value)
     table.add_row("Warnings", "; ".join(inspection.warnings) or "none")
     console.print(table)
-    if not inspection.is_sdxl:
+    if not inspection.supported:
         raise typer.Exit(code=2)
 
 

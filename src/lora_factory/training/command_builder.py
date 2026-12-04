@@ -8,8 +8,9 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
 
-from lora_factory.config.models import TrainingPlan
+from lora_factory.config.models import ModelComponents, TrainingPlan
 from lora_factory.gpu.models import GpuBinding
+from lora_factory.model.families import ComponentRole, family_spec
 
 _SAFE_IDENTIFIER = re.compile(r"^[\w.+-]{1,128}$", re.UNICODE)
 _WINDOWS_RESERVED = {
@@ -60,6 +61,7 @@ def build_sd_scripts_command(
     seed: int,
     resume_state: Path | None = None,
     extra_environment: Mapping[str, str] | None = None,
+    components: ModelComponents | None = None,
 ) -> TrainingCommand:
     """Build one-process Accelerate invocation without shell interpretation."""
 
@@ -80,18 +82,27 @@ def build_sd_scripts_command(
     output_name = _validated_identifier(output_name, label="output name")
     optimizer = _validated_identifier(plan.optimizer, label="optimizer")
     scheduler = _validated_identifier(plan.scheduler, label="scheduler")
-    training_script = sd_scripts_root / "sdxl_train_network.py"
+    spec = family_spec(plan.model_family)
+    training_script = sd_scripts_root / spec.training_script
+    provided_components = (components or ModelComponents()).provided()
     required_files = {
         "managed Python": python_executable,
         "sd-scripts training entrypoint": training_script,
         "base model": pretrained_model,
         "dataset config": dataset_config,
+        **{f"{role.value} component": path for role, path in provided_components.items()},
     }
     for label, path in required_files.items():
         if not path.is_file():
             raise ValueError(f"{label} does not exist: {path}")
     if resume_state is not None and not resume_state.exists():
         raise ValueError(f"Resume state does not exist: {resume_state}")
+    if plan.v_parameterization and spec.flow_matching:
+        raise ValueError(f"v-parameterization is not valid for {spec.label}")
+    allowed_roles = {*spec.required_components, *spec.optional_components}
+    unexpected = sorted(role.value for role in provided_components if role not in allowed_roles)
+    if unexpected:
+        raise ValueError(f"{spec.label} does not use component file(s): {', '.join(unexpected)}")
 
     argv: list[str] = [
         str(python_executable),
@@ -106,11 +117,23 @@ def build_sd_scripts_command(
         f"--output_dir={output_dir}",
         f"--output_name={output_name}",
         "--save_model_as=safetensors",
-        "--network_module=networks.lora",
+        f"--network_module={spec.network_module}",
         f"--network_dim={plan.network_dim}",
         f"--network_alpha={plan.network_alpha}",
         f"--unet_lr={plan.unet_lr:.12g}",
-        f"--text_encoder_lr={plan.text_encoder_lr:.12g}",
+    ]
+    if plan.train_text_encoder:
+        argv.append(f"--text_encoder_lr={plan.text_encoder_lr:.12g}")
+    else:
+        argv.append("--network_train_unet_only")
+    # sd-scripts names each companion-file option after the component role.
+    argv.extend(
+        f"--{role.value}={component_path}"
+        for role in ComponentRole
+        if (component_path := provided_components.get(role)) is not None
+    )
+    argv.extend(spec.extra_training_args)
+    argv += [
         f"--optimizer_type={optimizer}",
         f"--lr_scheduler={scheduler}",
         f"--mixed_precision={plan.precision}",
@@ -126,12 +149,31 @@ def build_sd_scripts_command(
         argv.append("--gradient_checkpointing")
     if plan.cache_latents:
         argv.append("--cache_latents")
+        if plan.cache_latents_to_disk:
+            argv.append("--cache_latents_to_disk")
     if plan.cache_text_encoder_outputs:
         argv.append("--cache_text_encoder_outputs")
+        if plan.cache_text_encoder_outputs_to_disk:
+            argv.append("--cache_text_encoder_outputs_to_disk")
     if plan.sdpa:
         argv.append("--sdpa")
     if plan.no_half_vae:
         argv.append("--no_half_vae")
+    if plan.v_parameterization:
+        argv.append("--v_parameterization")
+        if plan.zero_terminal_snr:
+            argv.append("--zero_terminal_snr")
+    if plan.fp8_base:
+        argv.append("--fp8_base")
+    if plan.blocks_to_swap:
+        argv.append(f"--blocks_to_swap={plan.blocks_to_swap}")
+    if plan.max_data_loader_workers:
+        argv.extend(
+            (
+                f"--max_data_loader_n_workers={plan.max_data_loader_workers}",
+                "--persistent_data_loader_workers",
+            )
+        )
     if plan.validation_enabled:
         argv.extend(
             (

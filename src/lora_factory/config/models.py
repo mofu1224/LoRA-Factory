@@ -10,6 +10,9 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from lora_factory.config.validation import validate_trigger_word_collision
+from lora_factory.model.families import ComponentRole, ModelFamily, PredictionType
+
+TrainingResolution = Literal[512, 640, 768, 896, 1024]
 
 GPU_UUID_PATTERN = re.compile(r"^GPU-[0-9a-fA-F-]{8,}$")
 WINDOWS_FORBIDDEN = set('<>:"/\\|?*')
@@ -125,8 +128,27 @@ class ProjectDraft(FrozenModel):
         )
 
 
+class ModelComponents(FrozenModel):
+    """Companion files for families whose checkpoint omits text encoders or the VAE."""
+
+    clip_l: Path | None = None
+    clip_g: Path | None = None
+    t5xxl: Path | None = None
+    ae: Path | None = None
+    gemma2: Path | None = None
+    qwen3: Path | None = None
+    vae: Path | None = None
+
+    def get(self, role: ComponentRole) -> Path | None:
+        value: Path | None = getattr(self, role.value)
+        return value
+
+    def provided(self) -> dict[ComponentRole, Path]:
+        return {role: path for role in ComponentRole if (path := self.get(role)) is not None}
+
+
 class AdvancedOverrides(FrozenModel):
-    resolution: Literal[768, 896, 1024] | None = None
+    resolution: TrainingResolution | None = None
     network_dim: Annotated[int | None, Field(ge=4, le=256)] = None
     network_alpha: Annotated[int | None, Field(ge=1, le=256)] = None
     batch_size: Annotated[int | None, Field(ge=1, le=32)] = None
@@ -157,6 +179,9 @@ class ProjectConfig(FrozenModel):
     trigger_word_mode: TriggerWordMode = TriggerWordMode.CODEX_SUGGEST
     advanced: AdvancedOverrides = Field(default_factory=AdvancedOverrides)
     locked_fields: frozenset[str] = Field(default_factory=frozenset)
+    model_family: ModelFamily | None = None
+    prediction_type: PredictionType | None = None
+    model_components: ModelComponents = Field(default_factory=ModelComponents)
 
     @field_validator("project_id")
     @classmethod
@@ -177,6 +202,13 @@ class ProjectConfig(FrozenModel):
             max_length=128,
             component_kind="filename",
         )
+
+    @field_validator("prediction_type")
+    @classmethod
+    def validate_prediction_override(cls, value: PredictionType | None) -> PredictionType | None:
+        if value is PredictionType.FLOW:
+            raise ValueError("Flow matching is implied by the model family and cannot be forced")
+        return value
 
     @field_validator("trigger_token")
     @classmethod
@@ -241,7 +273,7 @@ class GpuCapability(FrozenModel):
 
 
 class TrainingPlan(FrozenModel):
-    resolution: Literal[768, 896, 1024]
+    resolution: TrainingResolution
     enable_bucket: bool = True
     bucket_no_upscale: bool = True
     random_crop: bool = False
@@ -273,6 +305,15 @@ class TrainingPlan(FrozenModel):
     training_gpu_uuid: str
     estimated_disk_mb: Annotated[int, Field(ge=1)]
     provenance: dict[str, str] = Field(default_factory=dict)
+    model_family: ModelFamily = ModelFamily.SDXL
+    v_parameterization: bool = False
+    zero_terminal_snr: bool = False
+    train_text_encoder: bool = True
+    blocks_to_swap: Annotated[int, Field(ge=0, le=60)] = 0
+    fp8_base: bool = False
+    cache_latents_to_disk: bool = False
+    cache_text_encoder_outputs_to_disk: bool = False
+    max_data_loader_workers: Annotated[int, Field(ge=0, le=16)] = 0
 
 
 class AppSettings(BaseModel):
@@ -290,6 +331,7 @@ class AppSettings(BaseModel):
     codex_startup_timeout_seconds: Annotated[int, Field(ge=5, le=600)] = 45
     codex_idle_timeout_seconds: Annotated[int, Field(ge=10, le=1200)] = 120
     codex_retry_backoff_seconds: Annotated[float, Field(ge=0, le=30)] = 1.0
+    ui_theme: Literal["light", "dark"] = "light"
 
 
 class ResolvedConfig(FrozenModel):
