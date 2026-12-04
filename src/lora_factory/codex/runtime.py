@@ -233,6 +233,26 @@ class CodexRuntimeAdapter:
         self.probe = probe
         self.probe_timeout_seconds = probe_timeout_seconds
         self._profiles_cache: dict[str | None, tuple[CodexRuntimeProfile, ...]] = {}
+        self._variants: dict[str, CodexRuntimeAdapter] = {}
+
+    def with_executable(self, executable: str) -> CodexRuntimeAdapter:
+        """This adapter for another Codex executable (e.g. the "CLI path" setting).
+
+        Variants are cached so their probed profiles are reused across reviews.
+        """
+
+        if not executable or executable == self.executable:
+            return self
+        variant = self._variants.get(executable)
+        if variant is None:
+            variant = CodexRuntimeAdapter(
+                executable,
+                source_environment=self._source_environment,
+                probe=self.probe,
+                probe_timeout_seconds=self.probe_timeout_seconds,
+            )
+            self._variants[executable] = variant
+        return variant
 
     def _environment_source(self) -> Mapping[str, str]:
         return self._source_environment if self._source_environment is not None else os.environ

@@ -341,6 +341,63 @@ def test_image_upload_off_is_a_choice_even_when_ai_is_required(tmp_path: Path) -
     assert "local rules were used" in (result.warning or "")
 
 
+def test_cancelling_a_review_closes_the_in_flight_http_request(tmp_path: Path) -> None:
+    """Cancel must cut the connection, not leave a request generating until its timeout."""
+
+    import socket
+    import threading
+    import time
+
+    from lora_factory.codex.gateway import CodexCallCancelled
+
+    server = socket.create_server(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+    request_seen = threading.Event()
+    closed_after: list[float] = []
+
+    def serve() -> None:
+        connection, _ = server.accept()
+        with connection:
+            connection.settimeout(10)
+            connection.recv(65536)  # the request arrives; never answer (a slow model)
+            request_seen.set()
+            started = time.monotonic()
+            try:
+                while connection.recv(65536):
+                    pass
+            except OSError:
+                pass
+            closed_after.append(time.monotonic() - started)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    gateway = HttpAssistantGateway(
+        provider_spec(AssistantProvider.OPENAI_COMPATIBLE),
+        AssistantSettings.model_validate(
+            {
+                "provider": AssistantProvider.OPENAI_COMPATIBLE,
+                "model": "slow-model",
+                "base_url": f"http://127.0.0.1:{port}/v1",
+            }
+        ),
+        api_key="local",
+        scratch_root=tmp_path / "runtime",
+        timeout_seconds=60,
+    )
+    token = CancellationToken()
+    threading.Thread(target=lambda: request_seen.wait(10) and token.cancel(), daemon=True).start()
+
+    with pytest.raises(CodexCallCancelled):
+        gateway.review(
+            CodexTaskType.DATASET_REVIEW, {"x": 1}, allow_fallback=True, cancellation=token
+        )
+    thread.join(5)
+    server.close()
+
+    assert request_seen.is_set()
+    assert closed_after and closed_after[0] < 3  # the server saw the client hang up
+
+
 def test_cancellation_stops_before_calling(tmp_path: Path) -> None:
     token = CancellationToken()
     token.cancel()
@@ -399,6 +456,36 @@ def test_factory_returns_the_gateway_for_the_selected_provider(tmp_path: Path) -
     )
     assert isinstance(http, HttpAssistantGateway)
     assert http.base_url == "http://localhost:1234/v1"
+
+
+def test_codex_gateway_runs_the_configured_cli_path(tmp_path: Path) -> None:
+    adapter = CodexRuntimeAdapter(probe=True)
+    custom = tmp_path / "tools" / "codex.exe"
+    custom.parent.mkdir()
+    custom.write_bytes(b"MZ")
+
+    gateway = build_review_gateway(
+        _settings(tmp_path, AssistantProvider.CODEX_CLI, executable=str(custom)),
+        codex_runtime=adapter,
+        secrets_root=tmp_path / "secrets",
+    )
+    assert isinstance(gateway, CodexGateway)
+    assert gateway.runtime.executable == str(custom)
+    assert gateway.runtime.resolve_executable() == str(custom.resolve())
+    assert gateway.runtime.probe is True
+    # The same variant (and its probed profiles) is reused for later reviews.
+    again = build_review_gateway(
+        _settings(tmp_path, AssistantProvider.CODEX_CLI, executable=str(custom)),
+        codex_runtime=adapter,
+        secrets_root=tmp_path / "secrets",
+    )
+    assert isinstance(again, CodexGateway) and again.runtime is gateway.runtime
+    default = build_review_gateway(
+        _settings(tmp_path, AssistantProvider.CODEX_CLI),
+        codex_runtime=adapter,
+        secrets_root=tmp_path / "secrets",
+    )
+    assert isinstance(default, CodexGateway) and default.runtime is adapter
 
 
 def test_api_key_comes_from_environment_and_status_never_shows_it(

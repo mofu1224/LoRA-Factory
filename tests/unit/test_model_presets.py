@@ -118,6 +118,41 @@ def _preset(tmp_path: Path, *contents: bytes) -> tuple[BaseModelPreset, dict[str
     return preset, {item.url: content for item, content in zip(files, contents, strict=True)}
 
 
+def test_replaced_cached_file_of_the_same_size_is_never_reused(tmp_path: Path) -> None:
+    content = b"checkpoint" * 50
+    preset, files = _preset(tmp_path, content)
+    server = _Server(files)
+    store = ModelStore(tmp_path / "models", transport=server, chunk_bytes=64)
+    target = store.ensure(preset).base_model
+    calls = len(server.calls)
+
+    # Same size, different bytes (a corrupted or swapped file at the cached path).
+    target.write_bytes(b"X" * len(content))
+    assert not store.is_ready(preset)
+
+    resolved = store.ensure(preset)
+
+    assert len(server.calls) == calls + 1  # the pinned file was fetched again
+    assert resolved.base_model.read_bytes() == content
+    assert store.is_ready(preset)
+
+
+def test_verified_file_without_a_record_is_hashed_once_and_kept(tmp_path: Path) -> None:
+    content = b"checkpoint" * 50
+    preset, files = _preset(tmp_path, content)
+    server = _Server(files)
+    store = ModelStore(tmp_path / "models", transport=server, chunk_bytes=64)
+    target = store.path_for(preset.checkpoint)
+    target.parent.mkdir(parents=True)
+    target.write_bytes(content)  # e.g. downloaded by an older version (no record yet)
+    assert not store.is_ready(preset)
+
+    store.ensure(preset)
+
+    assert server.calls == []  # matched the pinned SHA-256: nothing downloaded
+    assert store.is_ready(preset)
+
+
 def test_ensure_downloads_verifies_reports_progress_and_reuses(tmp_path: Path) -> None:
     preset, files = _preset(tmp_path, b"checkpoint" * 50, b"encoder" * 20, b"vae" * 10)
     server = _Server(files)

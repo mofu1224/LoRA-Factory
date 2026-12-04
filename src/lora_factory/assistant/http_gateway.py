@@ -10,8 +10,11 @@ metadata-free, resized JPEG derivatives leave the machine.
 from __future__ import annotations
 
 import base64
+import contextlib
+import http.client
 import json
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -90,17 +93,95 @@ class AssistantUnavailable(RuntimeError):
     """The provider is not configured well enough to be called."""
 
 
+class _ConnectionTracker:
+    """Remember the open sockets of in-flight requests so Cancel can cut them."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._connections: set[http.client.HTTPConnection] = set()
+
+    def track(self, connection: http.client.HTTPConnection) -> http.client.HTTPConnection:
+        with self._lock:
+            self._connections.add(connection)
+        return connection
+
+    def forget(self, connection: http.client.HTTPConnection) -> None:
+        with self._lock:
+            self._connections.discard(connection)
+
+    def abort_all(self) -> int:
+        with self._lock:
+            connections = list(self._connections)
+            self._connections.clear()
+        for connection in connections:
+            sock = connection.sock
+            if sock is not None:
+                # Unblocks a pending send/recv on the worker thread at once.
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+            connection.close()
+        return len(connections)
+
+
+class _TrackingHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, tracker: _ConnectionTracker) -> None:
+        super().__init__()
+        self._tracker = tracker
+
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        def connect(host: str, **kwargs: Any) -> http.client.HTTPConnection:
+            return self._tracker.track(http.client.HTTPConnection(host, **kwargs))
+
+        return self.do_open(connect, req)
+
+
+class _TrackingHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, tracker: _ConnectionTracker) -> None:
+        super().__init__()
+        self._tracker = tracker
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        def connect(host: str, **kwargs: Any) -> http.client.HTTPConnection:
+            return self._tracker.track(http.client.HTTPSConnection(host, **kwargs))
+
+        return self.do_open(connect, req, context=self._context)  # type: ignore[attr-defined]
+
+
+class UrllibTransport:
+    """Default transport: urllib (honours proxy variables) with an ``abort`` hook.
+
+    Cancelling a review closes the connection instead of leaving a daemon thread
+    uploading images or waiting for a paid generation until the timeout.
+    """
+
+    def __init__(self) -> None:
+        self._tracker = _ConnectionTracker()
+
+    def __call__(
+        self, url: str, headers: Mapping[str, str], body: bytes, timeout: float
+    ) -> HttpReply:
+        request = urllib.request.Request(  # noqa: S310 - scheme validated by AssistantSettings.
+            url, data=body, headers=dict(headers), method="POST"
+        )
+        opener = urllib.request.build_opener(
+            _TrackingHTTPHandler(self._tracker), _TrackingHTTPSHandler(self._tracker)
+        )
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                return HttpReply(int(response.status), response.read(_MAX_RESPONSE_BYTES))
+        except urllib.error.HTTPError as error:
+            return HttpReply(int(error.code), error.read(_MAX_RESPONSE_BYTES))
+
+    def abort(self) -> None:
+        self._tracker.abort_all()
+
+
 def urllib_transport(
     url: str, headers: Mapping[str, str], body: bytes, timeout: float
 ) -> HttpReply:
-    request = urllib.request.Request(  # noqa: S310 - scheme validated by AssistantSettings.
-        url, data=body, headers=dict(headers), method="POST"
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-            return HttpReply(int(response.status), response.read(_MAX_RESPONSE_BYTES))
-    except urllib.error.HTTPError as error:
-        return HttpReply(int(error.code), error.read(_MAX_RESPONSE_BYTES))
+    """One-shot request without an abort hook (kept for callers that pass a function)."""
+
+    return UrllibTransport()(url, headers, body, timeout)
 
 
 class _CallTimedOut(RuntimeError):
@@ -131,10 +212,18 @@ def _call_with_cancellation(
     worker = threading.Thread(target=target, name="assistant-http", daemon=True)
     worker.start()
     while worker.is_alive():
+        stop: type[RuntimeError] | None = None
         if cancellation is not None and cancellation.cancelled:
-            raise _CallCancelled
-        if time.monotonic() >= deadline:
-            raise _CallTimedOut
+            stop = _CallCancelled
+        elif time.monotonic() >= deadline:
+            stop = _CallTimedOut
+        if stop is not None:
+            # Cut the in-flight request so it stops uploading / generating (and billing).
+            abort = getattr(transport, "abort", None)
+            if callable(abort):
+                abort()
+                worker.join(2.0)
+            raise stop
         worker.join(0.05)
     if "error" in outcome:
         raise outcome["error"]
@@ -177,7 +266,7 @@ class HttpAssistantGateway:
         self.scratch_root = scratch_root
         self.timeout_seconds = timeout_seconds
         self.max_attempts = max_attempts
-        self.transport = transport or urllib_transport
+        self.transport: Transport = transport or UrllibTransport()
         self.base_url = effective_base_url(settings)
         self.model = effective_model(settings)
 

@@ -4,12 +4,15 @@ Files land in ``<app>/models/<owner>--<repo>/<revision>/<path>`` so the store
 stays inside the portable application folder.  A download is written to a
 ``.part`` file, resumed with an HTTP ``Range`` request after an interruption,
 and only renamed into place after its size and SHA-256 match the catalog.
-A finished file therefore *is* the verification record.
+A ``<file>.verified.json`` record (hash, size, modification time) is written
+next to it; a file whose record is missing or no longer matches is hashed again
+before use, so a replaced or corrupted file of the same size is never trained on.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import urllib.error
@@ -109,8 +112,49 @@ class ModelStore:
         return self.root / _safe_relative(file)
 
     def is_present(self, file: RemoteFile) -> bool:
+        """True only for a file whose verification record still matches it."""
+
         path = self.path_for(file)
-        return path.is_file() and path.stat().st_size == file.size
+        try:
+            stat = path.stat()
+            record = json.loads(self._record_path(file).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return (
+            stat.st_size == file.size
+            and isinstance(record, dict)
+            and record.get("sha256") == file.sha256
+            and record.get("size") == file.size
+            and record.get("mtime_ns") == stat.st_mtime_ns
+        )
+
+    def _record_path(self, file: RemoteFile) -> Path:
+        target = self.path_for(file)
+        return target.with_name(target.name + ".verified.json")
+
+    def _write_record(self, file: RemoteFile) -> None:
+        stat = self.path_for(file).stat()
+        record = {"sha256": file.sha256, "size": file.size, "mtime_ns": stat.st_mtime_ns}
+        self._record_path(file).write_text(json.dumps(record), encoding="utf-8")
+
+    def _reverify(self, file: RemoteFile, cancellation: CancellationToken) -> bool:
+        """Hash a same-size file that has no valid record; keep it only if it matches."""
+
+        path = self.path_for(file)
+        if not path.is_file() or path.stat().st_size != file.size:
+            return False
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(self._chunk), b""):
+                cancellation.raise_if_cancelled()
+                digest.update(block)
+        if digest.hexdigest() == file.sha256:
+            self._write_record(file)
+            return True
+        # Replaced or corrupted: never train on it; download the pinned file again.
+        path.unlink()
+        self._record_path(file).unlink(missing_ok=True)
+        return False
 
     def missing_bytes(self, preset: BaseModelPreset) -> int:
         return sum(item.size for item in preset.files if not self.is_present(item))
@@ -139,7 +183,11 @@ class ModelStore:
         """Download every missing file of ``preset`` and return the local paths."""
 
         token = cancellation or CancellationToken()
-        missing = [item for item in preset.files if not self.is_present(item)]
+        missing = [
+            item
+            for item in preset.files
+            if not self.is_present(item) and not self._reverify(item, token)
+        ]
         if missing:
             self.root.mkdir(parents=True, exist_ok=True)
             needed = sum(item.size - self._part_size(item) for item in missing)
@@ -262,6 +310,7 @@ class ModelStore:
                 "the damaged file was removed, start again to re-download it"
             )
         os.replace(part, target)
+        self._write_record(file)
 
     def _fetch(
         self,

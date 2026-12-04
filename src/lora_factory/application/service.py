@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -94,6 +95,7 @@ from lora_factory.config.models import (
     DestinationConfig,
     DestinationKind,
     GpuCapability,
+    ModelComponents,
     PresetKind,
     ProjectConfig,
     ProjectDraft,
@@ -156,6 +158,7 @@ from lora_factory.model.families import (
     ModelFamily,
     family_spec,
 )
+from lora_factory.model.hashes import cached_sha256_file
 from lora_factory.model.inspector import ModelInspectionError, inspect_base_model
 from lora_factory.packaging.destinations import copy_without_overwrite
 from lora_factory.packaging.finalizer import (
@@ -339,6 +342,17 @@ def _stage_output(context: PipelineContext, stage: PipelineStage) -> dict[str, A
     return value
 
 
+def _model_component_sha256s(components: ModelComponents) -> dict[str, str]:
+    """SHA-256 of every companion model (by role) that the trainer will read."""
+
+    values = components.model_dump()
+    return {
+        role: cached_sha256_file(Path(path))
+        for role, path in sorted(values.items())
+        if path is not None
+    }
+
+
 def _safe_output_directory(root: Path, name: str) -> Path:
     candidate = root.resolve(strict=False) / name
     if not candidate.exists() or not any(candidate.iterdir()):
@@ -445,6 +459,7 @@ class LoRAFactoryController:
         assistant_http_get: HttpGetter | None = None,
     ) -> None:
         configure_process_environment()
+        self._settings_lock = threading.RLock()
         self.settings = settings or default_app_settings()
         self.settings.projects_root.mkdir(parents=True, exist_ok=True)
         self.settings.managed_runtime_root.mkdir(parents=True, exist_ok=True)
@@ -726,9 +741,17 @@ class LoRAFactoryController:
         return self.run_pipeline(config, emit)
 
     def _save_settings(self, updates: Mapping[str, Any]) -> None:
-        updated = AppSettings.model_validate({**self.settings.model_dump(), **updates})
-        write_json_atomic(_settings_path(), updated.model_dump(mode="json"))
-        self.settings = updated
+        """Merge ``updates`` into the latest settings and persist them atomically.
+
+        Quick Start and AI-settings saves run on worker threads while the GUI may save
+        destinations or the theme; the lock makes each read-merge-write one step so
+        no concurrent change is silently discarded.
+        """
+
+        with self._settings_lock:
+            updated = AppSettings.model_validate({**self.settings.model_dump(), **updates})
+            write_json_atomic(_settings_path(), updated.model_dump(mode="json"))
+            self.settings = updated
 
     def recent_projects(self) -> Sequence[Mapping[str, Any]]:
         values: list[dict[str, Any]] = []
@@ -847,19 +870,14 @@ class LoRAFactoryController:
             self._cancellation.cancel()
 
     def save_destinations(self, destinations: Sequence[Mapping[str, Any]]) -> None:
-        self._destinations = tuple(DestinationConfig.model_validate(item) for item in destinations)
-        self.settings = self.settings.model_copy(update={"destinations": list(self._destinations)})
-        write_json_atomic(
-            _settings_path(),
-            self.settings.model_dump(mode="json"),
-        )
+        validated = tuple(DestinationConfig.model_validate(item) for item in destinations)
+        self._save_settings({"destinations": [item.model_dump(mode="json") for item in validated]})
+        self._destinations = validated
 
     def save_ui_theme(self, theme: str) -> None:
         """Persist the GUI theme in the portable settings file."""
 
-        updated = AppSettings.model_validate({**self.settings.model_dump(), "ui_theme": theme})
-        write_json_atomic(_settings_path(), updated.model_dump(mode="json"))
-        self.settings = updated
+        self._save_settings({"ui_theme": theme})
 
     def repair_setup(self, check_name: str) -> None:
         if check_name != "Managed Training Runtime":
@@ -3903,6 +3921,9 @@ class LoRAFactoryController:
                         plan=plan,
                         seed=42,
                         backend_version=backend.version,
+                        model_component_sha256s=_model_component_sha256s(
+                            context.config.model_components
+                        ),
                     )
                     attempt = prepare_training_attempt(
                         run_directory=run_directory,

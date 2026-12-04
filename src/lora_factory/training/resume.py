@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -39,11 +40,22 @@ def training_request_fingerprint(
     plan: TrainingPlan,
     seed: int,
     backend_version: str,
+    model_component_sha256s: Mapping[str, str] | None = None,
 ) -> str:
-    """Fingerprint every input that must remain compatible with optimizer state."""
+    """Fingerprint every input that must remain compatible with optimizer state.
+
+    ``model_component_sha256s`` (e.g. Anima's Qwen3 text encoder and VAE, by role)
+    are part of the trainer input, so replacing one at the same path must not
+    resume the old optimizer state.  Runs without components keep their previous
+    fingerprint, so existing resumable runs stay resumable.
+    """
 
     if not re.fullmatch(r"[0-9a-fA-F]{64}", base_model_sha256):
         raise ValueError("base_model_sha256 must contain exactly 64 hexadecimal characters")
+    components = dict(model_component_sha256s or {})
+    for role, digest in components.items():
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            raise ValueError(f"model component {role!r} needs a 64-character SHA-256")
     if not dataset_config.is_file():
         raise FileNotFoundError(f"Dataset config does not exist: {dataset_config}")
     payload: dict[str, Any] = {
@@ -56,6 +68,10 @@ def training_request_fingerprint(
         "seed": seed,
         "backend_version": backend_version,
     }
+    if components:
+        payload["model_component_sha256s"] = {
+            role: digest.casefold() for role, digest in sorted(components.items())
+        }
     encoded = json.dumps(
         payload,
         ensure_ascii=False,
