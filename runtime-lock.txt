@@ -9,7 +9,7 @@ charset-normalizer==3.4.9
 colorama==0.4.6
 diffusers==0.32.1
 einops==0.7.0
-filelock==4.2.12
+filelock==4.3.0
 flatbuffers==25.12.19
 fsspec==2026.4.0
 ftfy==6.3.1
