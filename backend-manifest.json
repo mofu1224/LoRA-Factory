@@ -7,7 +7,7 @@
   "managed_python_license": "PSF-2.0",
   "runtime_lock": {
     "path": "runtime-lock.txt",
-    "sha256": "33c408f3802e916e603cf9ada6a40b8861d538190ac77d83fbc2197d62ac45f2",
+    "sha256": "c11651ada5dc85cdbd84ddfd63c5769fe77f89adc82dca3bf0fc54fcd49138b6",
     "platform": "win32",
     "python": "3.12.13",
     "package_count": 57,
