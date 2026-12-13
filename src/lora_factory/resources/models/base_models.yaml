@@ -1,0 +1,141 @@
+# Quick Start base-model presets.
+#
+# Every preset names immutable Hugging Face files: the repository commit (40 hex),
+# the repository-relative path, the byte size and the SHA-256 published by the
+# Hub's LFS pointer.  The downloader refuses anything that does not match.
+#
+# To add a model of an already supported family (see FAMILY_SPECS in
+# src/lora_factory/model/families.py) only this file changes:
+#   - family:     a ModelFamily value (sdxl, anima)
+#   - prediction: one of the family's prediction_types (sdxl: epsilon or
+#                 v_prediction; anima: flow)
+#   - files:      exactly one checkpoint (no role) plus one file per component
+#                 the family requires (anima: qwen3 and vae)
+# The file is validated when the application starts; `uv run pytest
+# tests/unit/test_model_presets.py` checks it too.  See docs/developer-guide.md.
+
+schema_version: 1
+default_preset: illustrious-xl-v0.1
+
+# Display order and headings of the Quick Start list.
+groups:
+  - id: illustrious
+    label: Illustrious (SDXL)
+  - id: sdxl
+    label: SDXL
+  - id: anima
+    label: Anima
+
+presets:
+  - id: illustrious-xl-v0.1
+    label: Illustrious-XL v0.1
+    group: illustrious
+    family: sdxl
+    prediction: epsilon
+    summary: >-
+      The original Illustrious base. LoRAs trained here work on most Illustrious
+      derivatives (WAI, NoobAI ε and others). Recommended default.
+    license: Fair AI Public License 1.0-SD
+    recommended: true
+    repo: OnomaAIResearch/Illustrious-xl-early-release-v0
+    revision: dca0dac303e6dc4b0c31d8001bc685b89b5d0204
+    files:
+      - path: Illustrious-XL-v0.1.safetensors
+        size: 6938040760
+        sha256: 3e15ba00387db678ab4a099f75771c4f5ac67fda9e7100a01d263eaf30145aa9
+
+  - id: illustrious-xl-v2.0
+    label: Illustrious-XL v2.0
+    group: illustrious
+    family: sdxl
+    prediction: epsilon
+    summary: Newer Illustrious base with higher native resolution and better prompts.
+    license: CreativeML Open RAIL-M
+    repo: OnomaAIResearch/Illustrious-XL-v2.0
+    revision: 69459c1fe6f46db41ab31e6114f05acc0e06bcaa
+    files:
+      - path: Illustrious-XL-v2.0.safetensors
+        size: 6938040674
+        sha256: c2a1a3eaa13d4c107dc7e00c3fe830cab427aa026362740ea094745b3422a331
+
+  - id: noobai-xl-eps-1.1
+    label: NoobAI-XL ε 1.1
+    group: illustrious
+    family: sdxl
+    prediction: epsilon
+    summary: Illustrious-based anime model trained on Danbooru and e621 (ε-prediction).
+    license: Fair AI Public License 1.0-SD
+    repo: Laxhar/noobai-XL-1.1
+    revision: 814a274af2b8097c0828819d561ec74c7d0c6cea
+    files:
+      - path: NoobAI-XL-v1.1.safetensors
+        size: 7105349958
+        sha256: 6681e8e4b134c81f16533acedb0d406d7e5e366e1624b4105178c64d00b05d51
+
+  - id: noobai-xl-vpred-1.0
+    label: NoobAI-XL v-pred 1.0
+    group: illustrious
+    family: sdxl
+    prediction: v_prediction
+    summary: >-
+      v-prediction NoobAI with zero terminal SNR: richer colours and contrast.
+      Use the LoRA with v-pred models only.
+    license: Fair AI Public License 1.0-SD
+    repo: Laxhar/noobai-XL-Vpred-1.0
+    revision: 66aa55e3469c27c29a89813cd35dd95fb7485fa1
+    files:
+      - path: NoobAI-XL-Vpred-v1.0.safetensors
+        size: 7105350110
+        sha256: ea349eeae87ca8d25ba902c93810f7ca83e5c82f920edf12f273af004ae02819
+
+  - id: animagine-xl-4.0
+    label: Animagine XL 4.0
+    group: sdxl
+    family: sdxl
+    prediction: epsilon
+    summary: SDXL anime model retrained from SDXL 1.0 (not Illustrious-based).
+    license: CreativeML Open RAIL++-M
+    repo: cagliostrolab/animagine-xl-4.0
+    revision: 2b7c1b397761bf5bd3cc42e5b39ec99314a75a96
+    files:
+      - path: animagine-xl-4.0.safetensors
+        size: 6938434056
+        sha256: 1d5b43ff75b6ab598502d4c779d2fbfa3dceca51c60c3b609640a60772333916
+
+  - id: sdxl-base-1.0
+    label: SDXL 1.0 base
+    group: sdxl
+    family: sdxl
+    prediction: epsilon
+    summary: Stability AI's general SDXL base model.
+    license: CreativeML Open RAIL++-M
+    repo: stabilityai/stable-diffusion-xl-base-1.0
+    revision: 462165984030d82259a11f4367a4eed129e94a7b
+    files:
+      - path: sd_xl_base_1.0.safetensors
+        size: 6938078334
+        sha256: 31e35c80fc4829d14f90153f4c74cd59c90b779f6afe05a74cd6120b893f7e5b
+
+  - id: anima-base-v1.0
+    label: Anima Base v1.0
+    group: anima
+    family: anima
+    prediction: flow
+    summary: >-
+      2B anime DiT by CircleStone Labs and Comfy Org. The model card recommends
+      training LoRAs on this Base version. Downloads the Qwen3 encoder and VAE too.
+    license: CircleStone Labs Non-Commercial License
+    repo: circlestone-labs/Anima
+    revision: 1bb9a04f43992ebb2ad28bcdb79bf14fc6ddf101
+    files:
+      - path: split_files/diffusion_models/anima-base-v1.0.safetensors
+        size: 4182218328
+        sha256: bd43b7cffe1ed1153d9c41e7beb2f18cb1273eafbaa3af3edd6a173dc90a006e
+      - path: split_files/text_encoders/qwen_3_06b_base.safetensors
+        size: 1192135096
+        sha256: cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba
+        role: qwen3
+      - path: split_files/vae/qwen_image_vae.safetensors
+        size: 253806246
+        sha256: a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f
+        role: vae

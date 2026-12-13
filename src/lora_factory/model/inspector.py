@@ -1,7 +1,8 @@
-"""Bounded safetensors header inspection for SDXL and Anima base models.
+"""Bounded safetensors header inspection for the supported base-model families.
 
-Other diffusion layouts are still recognised so the user gets a precise
-"not supported" reason instead of a generic parsing failure.
+The family detectors are declared in :mod:`lora_factory.model.families`.  Other
+diffusion layouts are still recognised so the user gets a precise "not
+supported" reason instead of a generic parsing failure.
 """
 
 from __future__ import annotations
@@ -17,16 +18,19 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from lora_factory.model.compatibility import ModelCompatibility
 from lora_factory.model.families import (
+    FAMILY_SPECS,
     SUPPORTED_SCOPE_TEXT,
     ComponentRole,
     ModelFamily,
     PredictionType,
+    TensorLayout,
+    detect_family,
+    family_spec,
 )
 from lora_factory.model.hashes import cached_sha256_file
 
 _MAX_HEADER_BYTES = 128 * 1024 * 1024
 _KEY_SAMPLE_LIMIT = 64
-_DIFFUSION_PREFIXES = ("model.diffusion_model.", "diffusion_model.", "net.", "model.", "unet.")
 
 # Lineage hints shown to the user.  They never change how a model is trained;
 # the tensor layout decides the family.
@@ -75,8 +79,11 @@ class ModelInspection(BaseModel):
 
     @property
     def resolved_prediction(self) -> PredictionType:
-        if self.family is ModelFamily.ANIMA:
-            return PredictionType.FLOW
+        if self.family is not None:
+            spec = family_spec(self.family)
+            if self.v_prediction and spec.supports_v_prediction:
+                return PredictionType.V_PREDICTION
+            return spec.default_prediction
         return PredictionType.V_PREDICTION if self.v_prediction else PredictionType.EPSILON
 
 
@@ -153,61 +160,31 @@ def _prediction_type(metadata: dict[str, str]) -> str | None:
     return None
 
 
-def _strip_prefix(key: str) -> str:
-    for prefix in _DIFFUSION_PREFIXES:
-        if key.startswith(prefix):
-            return key[len(prefix) :]
-    return key
-
-
-def _has(keys: tuple[str, ...], *markers: str) -> bool:
-    return any(marker in key for key in keys for marker in markers)
-
-
 def _detect_family(lowered: tuple[str, ...]) -> tuple[ModelFamily | None, list[str], list[str]]:
-    """Classify by tensor namespaces only; names and metadata are never trusted here."""
+    """Classify by tensor namespaces only; names and metadata are never trusted here.
 
-    evidence: list[str] = []
+    The family detectors live in :data:`FAMILY_SPECS`; this function only turns
+    the result into user-facing evidence and warnings.
+    """
+
+    layout = TensorLayout.from_keys(lowered)
+    family, detected_evidence, rejected = detect_family(layout)
+    evidence = list(detected_evidence)
     warnings: list[str] = []
-    stripped = tuple(_strip_prefix(key) for key in lowered)
-
-    def unsupported(label: str) -> tuple[None, list[str], list[str]]:
-        evidence.append(f"{label} tensor layout found")
-        warnings.append(f"{label} is not supported; LoRA Factory trains {SUPPORTED_SCOPE_TEXT}")
-        return None, evidence, warnings
-
-    if _has(stripped, "joint_blocks.") and _has(stripped, "context_embedder."):
-        return unsupported("Stable Diffusion 3 / 3.5")
-    if _has(stripped, "double_blocks.") and _has(stripped, "single_blocks."):
-        if _has(stripped, "distilled_guidance_layer."):
-            return unsupported("Chroma")
-        return unsupported("FLUX.1")
-    if _has(stripped, "cap_embedder.") and _has(stripped, "context_refiner."):
-        return unsupported("Lumina Image 2.0")
-    if _has(stripped, "llm_adapter.") or (
-        _has(stripped, "adaln_modulation_self_attn") and _has(stripped, "x_embedder.")
-    ):
-        evidence.append("MiniTrainDIT blocks with LLM adapter found (Anima)")
-        return ModelFamily.ANIMA, evidence, warnings
-    has_unet = any(
-        key.startswith(("model.diffusion_model.", "unet.", "diffusion_model.")) for key in lowered
-    )
-    if has_unet:
-        evidence.append("UNet/diffusion model tensor namespace found")
-    if has_unet and _has(
-        lowered, "conditioner.embedders.1.", "text_encoder_2.", "text_encoders.clip_g."
-    ):
-        evidence.append("SDXL second text encoder tensor namespace found")
-        return ModelFamily.SDXL, evidence, warnings
-    if has_unet and _has(lowered, "cond_stage_model.transformer.", "text_encoder."):
-        return unsupported("Stable Diffusion 1.x")
-    if has_unet and _has(lowered, "cond_stage_model.model."):
-        return unsupported("Stable Diffusion 2.x")
-    warnings.append(
-        "Neither the SDXL UNet with dual text encoders nor the Anima DiT layout was found; "
-        f"LoRA Factory trains {SUPPORTED_SCOPE_TEXT}"
-    )
-    return None, evidence, warnings
+    if rejected is not None:
+        if layout.has_unet:
+            evidence.append("UNet/diffusion model tensor namespace found")
+        evidence.append(f"{rejected} tensor layout found")
+        warnings.append(f"{rejected} is not supported; LoRA Factory trains {SUPPORTED_SCOPE_TEXT}")
+    elif family is None:
+        if layout.has_unet:
+            evidence.append("UNet/diffusion model tensor namespace found")
+        expected = ", ".join(spec.layout_description for spec in FAMILY_SPECS.values())
+        warnings.append(
+            f"No supported tensor layout was found (expected: {expected}); "
+            f"LoRA Factory trains {SUPPORTED_SCOPE_TEXT}"
+        )
+    return family, evidence, warnings
 
 
 def _embedded_components(
@@ -246,7 +223,7 @@ def inspect_base_model(path: Path, *, compute_hash: bool = True) -> ModelInspect
     prediction = _prediction_type(metadata)
     v_prediction = False
     zero_terminal_snr = False
-    if family is ModelFamily.SDXL:
+    if family is not None and family_spec(family).supports_v_prediction:
         stem = path.stem.lower()
         if "v_pred" in lowered_keys:
             v_prediction = True

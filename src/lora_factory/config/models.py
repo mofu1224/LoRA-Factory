@@ -11,7 +11,12 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from lora_factory.config.validation import validate_trigger_word_collision
-from lora_factory.model.families import ComponentRole, ModelFamily, PredictionType
+from lora_factory.model.families import (
+    SUPPORTED_SCOPE_TEXT,
+    ComponentRole,
+    ModelFamily,
+    PredictionType,
+)
 
 TrainingResolution = Literal[512, 640, 768, 896, 1024]
 
@@ -133,7 +138,11 @@ _RETIRED_COMPONENT_KEYS = frozenset({"clip_l", "clip_g", "t5xxl", "ae", "gemma2"
 
 
 class ModelComponents(FrozenModel):
-    """Companion files for Anima, whose checkpoint omits the text encoder and VAE."""
+    """Companion files for families whose checkpoint omits some parts (e.g. Anima).
+
+    There is one field per ``ComponentRole``, named after the role's value; the
+    module refuses to import if the two drift apart.
+    """
 
     qwen3: Path | None = None
     vae: Path | None = None
@@ -154,7 +163,7 @@ class ModelComponents(FrozenModel):
         if filled:
             raise ValueError(
                 f"Component {filled[0]!r} belongs to a base-model family that is no longer "
-                "supported (SDXL and Anima only)"
+                f"supported ({SUPPORTED_SCOPE_TEXT} only)"
             )
         return {key: item for key, item in value.items() if key not in _RETIRED_COMPONENT_KEYS}
 
@@ -164,6 +173,19 @@ class ModelComponents(FrozenModel):
 
     def provided(self) -> dict[ComponentRole, Path]:
         return {role: path for role in ComponentRole if (path := self.get(role)) is not None}
+
+
+def _check_component_fields() -> None:
+    roles = {role.value for role in ComponentRole}
+    fields = set(ModelComponents.model_fields)
+    if roles != fields:
+        raise RuntimeError(
+            "ModelComponents fields must match ComponentRole values: "
+            f"missing {sorted(roles - fields)}, unexpected {sorted(fields - roles)}"
+        )
+
+
+_check_component_fields()
 
 
 class AdvancedOverrides(FrozenModel):

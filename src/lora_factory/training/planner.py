@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal, cast, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -18,6 +18,7 @@ from lora_factory.config.models import (
     TrainingResolution,
 )
 from lora_factory.model.families import (
+    SUPPORTED_SCOPE_TEXT,
     ComponentRole,
     FamilySpec,
     ModelFamily,
@@ -88,19 +89,25 @@ def select_model(project: ProjectConfig, inspection: ModelInspection | None) -> 
     if family is None:
         reason = "; ".join(inspection.warnings) if inspection is not None else ""
         raise TrainingPlanningError(
-            "The base model is not a supported SDXL (Illustrious-XL, NoobAI-XL, Animagine XL) "
-            "or Anima checkpoint" + (f": {reason}" if reason else "")
+            f"The base model is not a supported {SUPPORTED_SCOPE_TEXT} checkpoint"
+            + (f": {reason}" if reason else "")
         )
     if detected is not None and family is not detected:
         raise TrainingPlanningError(
             f"The checkpoint tensors look like {detected.value}, not {family.value}"
         )
-    if family is ModelFamily.ANIMA:
-        return ModelSelection(family=family, prediction=PredictionType.FLOW)
-    detected_v = inspection is not None and inspection.v_prediction
+    spec = family_spec(family)
+    if not spec.prediction_selectable:
+        # The parameterisation is implied by the family (e.g. flow matching).
+        return ModelSelection(family=family, prediction=spec.default_prediction)
+    detected_v = spec.supports_v_prediction and inspection is not None and inspection.v_prediction
     prediction = project.prediction_type or (
-        PredictionType.V_PREDICTION if detected_v else PredictionType.EPSILON
+        PredictionType.V_PREDICTION if detected_v else spec.default_prediction
     )
+    if prediction not in spec.prediction_types:
+        raise TrainingPlanningError(
+            f"{spec.label} does not support {prediction.value} parameterisation"
+        )
     zero_terminal_snr = prediction is PredictionType.V_PREDICTION and (
         inspection is None or inspection.zero_terminal_snr or project.prediction_type is not None
     )
@@ -121,7 +128,7 @@ def missing_components(
     )
 
 
-_VALID_RESOLUTIONS = frozenset({768, 896, 1024})
+_VALID_RESOLUTIONS = frozenset(get_args(TrainingResolution))
 
 
 def _as_resolution(value: int) -> TrainingResolution:
@@ -135,7 +142,7 @@ def _auto_resolution(
     gpu: GpuCapability,
     network_dim: int,
     candidates: Sequence[int],
-    family: ModelFamily = ModelFamily.SDXL,
+    spec: FamilySpec,
 ) -> TrainingResolution:
     observed_short_side = statistics.short_side_p10 or statistics.short_side_median
     if observed_short_side >= 960:
@@ -144,41 +151,11 @@ def _auto_resolution(
         image_cap = 896
     else:
         image_cap = 768
-    if family is ModelFamily.ANIMA:
-        # The 2B DiT trades VRAM for block swapping instead of resolution.
-        vram_cap = 768 if gpu.free_vram_mb < 8 * 1024 else 1024
-    elif gpu.free_vram_mb < 10 * 1024:
-        vram_cap = 768
-    elif gpu.free_vram_mb < 16 * 1024:
-        vram_cap = 896
-    else:
-        vram_cap = 1024
-    if family is ModelFamily.SDXL and network_dim >= 64 and vram_cap > 768:
-        vram_cap = 896
-    cap = min(image_cap, vram_cap)
+    cap = min(image_cap, spec.resolution_cap(gpu.free_vram_mb, network_dim))
     eligible = [value for value in candidates if value <= cap]
     if not eligible:
         raise TrainingPlanningError("Preset has no resolution compatible with dataset and GPU")
     return _as_resolution(max(eligible))
-
-
-def _auto_batch(
-    resolution: int,
-    free_vram_mb: int,
-    network_dim: int,
-    family: ModelFamily = ModelFamily.SDXL,
-) -> int:
-    rank_cost = 1 if network_dim <= 32 else 2
-    if family is ModelFamily.ANIMA:
-        # Transformer: one image per step; the effective batch comes from accumulation.
-        return 2 if free_vram_mb >= 40 * 1024 and resolution <= 768 else 1
-    if resolution == 1024:
-        batch = 2 if free_vram_mb >= 20 * 1024 else 1
-    elif resolution == 896:
-        batch = 4 if free_vram_mb >= 24 * 1024 else 2 if free_vram_mb >= 14 * 1024 else 1
-    else:
-        batch = 4 if free_vram_mb >= 20 * 1024 else 2 if free_vram_mb >= 10 * 1024 else 1
-    return max(1, batch // rank_cost)
 
 
 def _target_steps(preset: PresetKind, statistics: DatasetStatistics, profile: PresetProfile) -> int:
@@ -290,7 +267,7 @@ def plan_training(
 
     candidates: Sequence[int] = (
         profile.training.resolution_candidates
-        if family is ModelFamily.SDXL
+        if spec.resolution_from_profile
         else spec.resolution_candidates
     )
     if advanced.resolution is not None and advanced.resolution not in spec.resolution_candidates:
@@ -299,7 +276,7 @@ def plan_training(
             f"{', '.join(str(value) for value in sorted(spec.resolution_candidates))}"
         )
     resolution = advanced.resolution or _auto_resolution(
-        statistics, gpu, network_dim, candidates, family
+        statistics, gpu, network_dim, candidates, spec
     )
     provenance["resolution"] = (
         _source(project, "resolution") if advanced.resolution is not None else "dataset_gpu_plan"
@@ -315,7 +292,7 @@ def plan_training(
         batch_size = batch_probe_result.selected_batch_size
         provenance["batch_size"] = f"batch_probe:{batch_probe_result.provider_version}"
     else:
-        batch_size = _auto_batch(resolution, gpu.free_vram_mb, network_dim, family)
+        batch_size = spec.batch_size(resolution, gpu.free_vram_mb, network_dim)
         provenance["batch_size"] = "gpu_plan_pending_probe"
     gradient_accumulation = advanced.gradient_accumulation or max(1, math.ceil(4 / batch_size))
     provenance["gradient_accumulation"] = (
@@ -422,7 +399,7 @@ def plan_training(
         provenance["fp8_base"] = "live_free_vram"
     v_parameterization = selection.prediction is PredictionType.V_PREDICTION
     if v_parameterization and not spec.supports_v_prediction:
-        raise TrainingPlanningError("v-prediction applies only to SDXL checkpoints")
+        raise TrainingPlanningError(f"{spec.label} checkpoints do not support v-prediction")
     if v_parameterization:
         provenance["v_parameterization"] = "model_inspection"
     estimated_disk_mb = max(

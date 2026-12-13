@@ -551,7 +551,13 @@ class ProjectEditor(QWidget):
                 if required
                 else "Optional .safetensors"
             )
-        self._model_form.setRowVisible(self.prediction_type, family is not ModelFamily.ANIMA)
+        self._model_form.setRowVisible(self.prediction_type, self._prediction_selectable())
+
+    def _prediction_selectable(self) -> bool:
+        """The prediction choice applies unless the family implies it (e.g. flow matching)."""
+
+        family = self.selected_family()
+        return family is None or family_spec(family).prediction_selectable
 
     def model_components(self) -> ModelComponents:
         values = {
@@ -698,9 +704,7 @@ class ProjectEditor(QWidget):
                 advanced=self._advanced,
                 model_family=self.model_family.currentData(),
                 prediction_type=(
-                    self.prediction_type.currentData()
-                    if self.selected_family() is not ModelFamily.ANIMA
-                    else None
+                    self.prediction_type.currentData() if self._prediction_selectable() else None
                 ),
                 model_components=self.model_components(),
             )

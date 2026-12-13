@@ -155,7 +155,6 @@ from lora_factory.model.downloads import DownloadProgress, ModelStore
 from lora_factory.model.families import (
     COMPONENT_LABELS,
     SUPPORTED_SCOPE_TEXT,
-    ModelFamily,
     family_spec,
 )
 from lora_factory.model.hashes import cached_sha256_file
@@ -621,8 +620,8 @@ class LoRAFactoryController:
             {
                 "preset_id": preset.preset_id,
                 "label": preset.label,
-                "group": preset.group.value,
-                "group_label": GROUP_LABELS[preset.group],
+                "group": preset.group,
+                "group_label": GROUP_LABELS.get(preset.group, preset.group),
                 "family": preset.family.value,
                 "prediction": preset.prediction.value,
                 "summary": preset.summary,
@@ -723,7 +722,9 @@ class LoRAFactoryController:
             # A dropped folder means "every image in it", subfolders included.
             advanced=AdvancedOverrides(recursive_import=True),
             model_family=preset.family,
-            prediction_type=(preset.prediction if preset.family is ModelFamily.SDXL else None),
+            prediction_type=(
+                preset.prediction if family_spec(preset.family).prediction_selectable else None
+            ),
             model_components=resolved.components,
         )
         self._save_settings(

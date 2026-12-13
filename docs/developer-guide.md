@@ -136,6 +136,38 @@ Planning直前には選択されたtraining GPU上で副作用のないBatch Pro
 
 CUDA 13.1 host baselineとwheel runtime labelが一致するだけではcompatibleと判断しません。GPU compute capability、wheel architecture、実tensor/bf16 operationを証拠にします。
 
+## 対応モデルの追加
+
+対応モデルは2層で宣言します。どちらも宣言を足すだけで、inspector、planner、batch probe、sampler、GUI、Quick startのコードは変更しません。
+
+| 追加したいもの | 変更する場所 | 例 |
+| --- | --- | --- |
+| 既存系統（SDXL、Anima）の新しいcheckpoint | `src/lora_factory/resources/models/base_models.yaml`のみ | WAI-Illustrious、NoobAI-XLの新版、Anima新版 |
+| 新しい系統（別の学習スクリプトを使うもの） | `src/lora_factory/model/families.py`の`ModelFamily`と`FAMILY_SPECS`（必要なら`ComponentRole`） | sd-scriptsが対応した新しいDiT系統 |
+
+### 既存系統のプリセットを追加する
+
+1. Hugging Faceのモデルカードでlicenseと推奨の学習対象を確認する。
+2. 対象ファイルのfull commit SHA（40桁）、repository内のpath、byte size、LFS pointerのSHA-256を確認する。`main`などのbranch名は使わない。
+3. `base_models.yaml`の`presets`へ1件追加する。`family`は系統、`prediction`はその系統の`prediction_types`の1つ（SDXL: `epsilon`／`v_prediction`、Anima: `flow`）。`files`はroleなしのcheckpoint 1件と、系統が必要とするcomponent（Anima: `qwen3`と`vae`）を1件ずつ並べる。別repositoryのcomponentはfileごとに`repo`と`revision`を書く。
+4. 新しい見出しが必要なら`groups`へ追加する。表示順は`groups`の順で、presetはgroupごとにまとめて並べ替えられる。
+5. `uv run pytest tests/unit/test_model_presets.py`を実行する。読み込み時に、未登録の系統・系統が対応しない予測方式・不足または余分なcomponent・hash形式・重複id・未定義group・`..`を含むpathを、問題点をすべて挙げて拒否する。アプリも起動時に同じ検証を行う。
+6. 実際に1回Quick startで取得し、hash検証と学習・samplingが通ることを確かめる。
+
+### 新しい系統を追加する
+
+1. pin済みsd-scriptsに、その系統の学習スクリプトとsamplingスクリプトがあることを確認する。
+2. `ModelFamily`へ値を追加し、`FAMILY_SPECS`へ`FamilySpec`を1件追加する。主な項目は次のとおり。
+   - 判定: `detect`（`TensorLayout`を受け取り、一致したら根拠の文字列を返す）、`layout_description`、`scope_label`。判定は`REJECTED_LAYOUTS`（拒否する系統、先に判定）、`FAMILY_SPECS`の順、`REJECTED_FALLBACK_LAYOUTS`（SD 1.x/2.x）の順で行う。拒否リストにある系統を対応に変える場合は、その項目を削除する。
+   - 予測方式: `prediction_types`（先頭が既定。`flow`は単独）。2つ以上あればGUIで選べる。
+   - 学習: `training_script`、`network_module`、`extra_training_args`、`required_components`／`optional_components`、text encoderの扱い、`swap_ladder`、`fp8`。
+   - 計画: `resolution_candidates`、`vram_resolution_caps`、`high_rank_resolution_cap`、`batch_steps`、`batch_scales_with_rank`、`vram_by_resolution`（空なら`base_vram_mb`からtransformer向けに見積もる）。
+   - sampling: `sampler`（`gen_img`または`minimal_inference`）、`sampling_script`、`minimal_inference`なら`sampling_checkpoint_flag`、`sampling_component_flags`、`sampling_extra_args`。
+3. 新しい付属ファイルが必要なら、`ComponentRole`、`COMPONENT_LABELS`、`config.models.ModelComponents`へ同じ名前のfieldを追加する。roleの値はsd-scriptsの学習optionの名前（`--<role>`）として使う。
+4. import時に`family_spec_problems()`が整合性を検証する（spec未登録、予測方式の矛盾、解像度範囲外、samplingで渡せない必須component、`ModelComponents`との不一致など）。問題があるとアプリは起動しない。
+5. `tests/unit/test_model_families.py`に、その系統のtensor判定・計画・学習コマンドのテストを追加し、`base_models.yaml`へプリセットを追加する。
+6. 実GPUで`scripts/smoke_real_backend.ps1`による学習・sampling・packagingを確認する。
+
 ## Safety checklist
 
 - `dataset/raw/`やsource imageを書き換えない。

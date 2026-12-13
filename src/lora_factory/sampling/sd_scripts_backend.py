@@ -1,11 +1,12 @@
 """Pinned sd-scripts sampler adapter with one selected visible GPU.
 
-SDXL checkpoints are sampled in batches: every request for one LoRA
+The command-line shape comes from the family spec (``FamilySpec.sampler``).
+``gen_img`` families (SDXL) are sampled in batches: every request for one LoRA
 checkpoint goes through a single ``--from_file`` invocation, so the base model
 is loaded once per checkpoint instead of once per image.  Per-line
 ``--d``/``--am``/``--w``/``--h`` options keep seeds, LoRA weights, and sizes
-exactly as requested.  Anima uses its minimal inference script one request at
-a time.
+exactly as requested.  ``minimal_inference`` families (Anima) run their script
+one request at a time.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from PIL import Image
 from lora_factory.config.models import ModelComponents
 from lora_factory.core.cancellation import CancellationToken
 from lora_factory.gpu.models import GpuBinding
-from lora_factory.model.families import ComponentRole, ModelFamily, family_spec
+from lora_factory.model.families import ModelFamily, SamplerStyle, family_spec
 from lora_factory.sampling.backend import SampleRequest, SampleResult
 from lora_factory.training.process_manager import ManagedProcessResult, ProcessManager
 from lora_factory.util.json import write_json_atomic
@@ -110,12 +111,16 @@ class SdScriptsSampler:
         }
 
     @property
-    def _uses_gen_img(self) -> bool:
-        # sdxl_gen_img.py has no v-prediction switch; gen_img.py --sdxl does.
-        return self.model_family is ModelFamily.SDXL and self.v_parameterization
+    def _uses_v_prediction_script(self) -> bool:
+        # Some gen_img scripts have no v-prediction switch; the spec names the one that does.
+        return self.v_parameterization and bool(self.spec.v_prediction_sampling_script)
 
-    def _unet_family_base(self, base_model: Path, output_directory: Path) -> list[str]:
-        script = "gen_img.py" if self._uses_gen_img else self.spec.sampling_script
+    def _gen_img_base(self, base_model: Path, output_directory: Path) -> list[str]:
+        script = (
+            self.spec.v_prediction_sampling_script
+            if self._uses_v_prediction_script
+            else self.spec.sampling_script
+        )
         arguments = [
             str(self.python_executable),
             str(self.sd_scripts_root / script),
@@ -124,8 +129,8 @@ class SdScriptsSampler:
             "--outdir",
             str(output_directory),
         ]
-        if self._uses_gen_img:
-            arguments.append("--sdxl")
+        if self._uses_v_prediction_script:
+            arguments.extend(self.spec.v_prediction_sampling_args)
         if self.v_parameterization:
             arguments.append("--v_parameterization")
             if self.zero_terminal_snr:
@@ -140,11 +145,11 @@ class SdScriptsSampler:
         return []
 
     def build_arguments(self, request: SampleRequest, output_directory: Path) -> list[str]:
-        if self.model_family is ModelFamily.SDXL:
+        if self.spec.sampler is SamplerStyle.GEN_IMG:
             prompt_expression = request.prompt
             if request.negative_prompt:
                 prompt_expression = f"{prompt_expression} --n {request.negative_prompt}"
-            arguments = self._unet_family_base(request.base_model_path, output_directory)
+            arguments = self._gen_img_base(request.base_model_path, output_directory)
             arguments += [
                 "--prompt",
                 prompt_expression,
@@ -173,18 +178,24 @@ class SdScriptsSampler:
                 str(request.weight),
             ]
             return arguments + self._precision_flag()
-        return self._flow_arguments(request, output_directory)
+        return self._minimal_inference_arguments(request, output_directory)
 
-    def _flow_arguments(self, request: SampleRequest, output_directory: Path) -> list[str]:
-        """Anima: one minimal-inference process per request."""
+    def _minimal_inference_arguments(
+        self, request: SampleRequest, output_directory: Path
+    ) -> list[str]:
+        """Transformer families: one minimal-inference process per request."""
 
         script = str(self.sd_scripts_root / self.spec.sampling_script)
         python = str(self.python_executable)
-        arguments = [python, script, "--dit", str(request.base_model_path)]
-        if (vae := self.components.get(ComponentRole.VAE)) is not None:
-            arguments += ["--vae", str(vae)]
-        if (qwen3 := self.components.get(ComponentRole.QWEN3)) is not None:
-            arguments += ["--text_encoder", str(qwen3)]
+        arguments = [
+            python,
+            script,
+            self.spec.sampling_checkpoint_flag,
+            str(request.base_model_path),
+        ]
+        for role, flag in self.spec.sampling_component_flags:
+            if (component := self.components.get(role)) is not None:
+                arguments += [flag, str(component)]
         arguments += ["--prompt", request.prompt]
         if request.negative_prompt:
             arguments += ["--negative_prompt", request.negative_prompt]
@@ -205,10 +216,7 @@ class SdScriptsSampler:
             str(request.checkpoint_path),
             "--lora_multiplier",
             str(request.weight),
-            "--qwen_image_vae_2d",
-            "--vae_chunk_size",
-            "64",
-            "--vae_disable_cache",
+            *self.spec.sampling_extra_args,
         ]
 
     def _run(
@@ -307,7 +315,7 @@ class SdScriptsSampler:
         self, requests: Sequence[SampleRequest], prompt_file: Path, output_directory: Path
     ) -> list[str]:
         first = requests[0]
-        arguments = self._unet_family_base(first.base_model_path, output_directory)
+        arguments = self._gen_img_base(first.base_model_path, output_directory)
         return [
             *arguments,
             "--from_file",
