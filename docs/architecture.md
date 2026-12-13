@@ -57,6 +57,12 @@ WD14 tagging、reference/generated CLIP embeddingは選択poolへ決定論的に
 
 WD14 helperはOOM時にbatchを半減し、成功batch sizeをGPU UUIDとmodel revisionごとにcacheします。CLIP helperも失敗batchのCUDA tensorとtraceback参照を解放してから半減再試行します。どちらもselected UUIDを再解決したchildのlogical `cuda:0`以外を使用しません。
 
+## Base-model families and presets
+
+系統ごとの違いは`model/families.py`の`FAMILY_SPECS`だけが持ちます。tensor判定（`detect`）、予測方式、学習スクリプトと追加引数、付属ファイル、解像度・batch・VRAMの見積もり、samplingの引数形式（`gen_img`／`minimal_inference`）を宣言し、inspector、planner、batch probe、command builder、sampler、GUIはspecを読むだけで、系統名で分岐しません。registryはimport時に`family_spec_problems()`で整合性を検証します。
+
+Quick startのプリセットはコードではなく`resources/models/base_models.yaml`のデータです。`model/catalog.py`が読み込み時にpydanticで形式（40桁commit、SHA-256、相対`.safetensors` path）を検証し、さらにregistryと照合して、系統が対応しない予測方式、不足・余分な付属ファイル、未定義groupを拒否します。追加手順は`developer-guide.md`の「対応モデルの追加」を参照してください。
+
 ## Dataset review and planning
 
 Review itemはAccepted、Warning、Rejected、Duplicate、Validationを重複可能なcategoryとして保持します。include/excludeとcaption overrideは次のimmutable run snapshotにだけ取り込まれます。手動includeされた品質Rejectは理由を失わずWarningへ格上げし、tag、caption、quality gate、TOML、manifestで同じaccepted集合を使います。

@@ -1,4 +1,4 @@
-"""Bounded, selected-GPU batch-size probes used before SDXL training."""
+"""Bounded, selected-GPU batch-size probes used before LoRA training."""
 
 from __future__ import annotations
 
@@ -105,19 +105,9 @@ def estimate_training_vram_mb(
     batch_overhead = (batch_size - 1) * 1536
     rank_overhead = max(0, network_dim - 32) * 8
     precision_overhead = 2048 if precision == "fp32" else 0
-    if model_family is ModelFamily.SDXL:
-        base_by_resolution = {512: 4096, 640: 5120, 768: 6144, 896: 8192, 1024: 10240}
-        base = base_by_resolution[resolution]
-    else:
-        spec = family_spec(model_family)
-        pixel_scale = (resolution * resolution) / (1024 * 1024)
-        activation = round(spec.base_vram_mb * 0.35 * pixel_scale)
-        weights = spec.base_vram_mb - round(spec.base_vram_mb * 0.35)
-        if fp8_base:
-            weights //= 2
-        # Each swapped block moves a slice of the weights to system RAM.
-        weights = max(weights // 4, weights - blocks_to_swap * 256)
-        base = max(spec.minimum_free_vram_mb // 2, weights + activation)
+    base = family_spec(model_family).base_reservation_mb(
+        resolution, blocks_to_swap=blocks_to_swap, fp8_base=fp8_base
+    )
     return base + batch_overhead + rank_overhead + precision_overhead
 
 

@@ -25,7 +25,7 @@ from lora_factory.config.models import (
     ProjectConfig,
     QuickStartRequest,
 )
-from lora_factory.model.catalog import BaseModelPreset, PresetGroup, RemoteFile
+from lora_factory.model.catalog import BaseModelPreset, RemoteFile
 from lora_factory.model.downloads import ModelStore
 from lora_factory.model.families import ModelFamily, PredictionType
 
@@ -97,7 +97,7 @@ def _controller(
     preset = BaseModelPreset(
         preset_id="illustrious-test",
         label="Illustrious test",
-        group=PresetGroup.ILLUSTRIOUS,
+        group="illustrious",
         family=ModelFamily.SDXL,
         prediction=PredictionType.EPSILON,
         summary="test preset",

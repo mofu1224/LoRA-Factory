@@ -21,6 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Changed
 
+- 対応モデルを後から追加しやすくしました。Quick startのプリセットは`src/lora_factory/resources/models/base_models.yaml`へ移し、既存系統のモデルはこのファイルへの追記だけで追加できます（読み込み時に系統・予測方式・付属ファイル・hashを検証）。系統ごとの違い（tensor判定、予測方式、解像度・batch・VRAMの見積もり、samplingの引数）は`FamilySpec`へ集約し、新しい系統は`ModelFamily`と`FAMILY_SPECS`への追加で対応できます。手順は`docs/developer-guide.md`の「対応モデルの追加」にあります。
 - SDXLの評価画像をcheckpointごとに1プロセスでまとめて生成し、base modelの再読み込みを減らしました。
 - 学習用画像をhard linkで用意し、latentとtext encoder出力をdiskへcacheします。Animaは空きVRAMに応じてblock swapを自動で使います。
 

@@ -10,14 +10,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+import yaml
 
 from lora_factory.core.cancellation import CancellationToken, CancelledError
 from lora_factory.model.catalog import (
     BASE_MODEL_PRESETS,
     DEFAULT_PRESET_ID,
+    GROUP_LABELS,
     BaseModelPreset,
-    PresetGroup,
+    CatalogError,
     RemoteFile,
+    parse_base_model_catalog,
     preset_by_id,
 )
 from lora_factory.model.downloads import DownloadProgress, ModelDownloadError, ModelStore
@@ -29,7 +32,8 @@ _REVISION = re.compile(r"^[0-9a-f]{40}$")
 
 def test_catalog_covers_illustrious_sdxl_and_anima_with_pinned_files() -> None:
     groups = {preset.group for preset in BASE_MODEL_PRESETS}
-    assert groups == {PresetGroup.ILLUSTRIOUS, PresetGroup.SDXL, PresetGroup.ANIMA}
+    assert groups == {"illustrious", "sdxl", "anima"} == set(GROUP_LABELS)
+    assert GROUP_LABELS["illustrious"] == "Illustrious (SDXL)"
     assert len({preset.preset_id for preset in BASE_MODEL_PRESETS}) == len(BASE_MODEL_PRESETS)
     assert preset_by_id(DEFAULT_PRESET_ID).recommended
     for preset in BASE_MODEL_PRESETS:
@@ -41,17 +45,136 @@ def test_catalog_covers_illustrious_sdxl_and_anima_with_pinned_files() -> None:
             assert _REVISION.match(item.revision), item
             assert item.size > 100 * 1024 * 1024
             assert item.url.startswith(f"https://huggingface.co/{item.repo_id}/resolve/")
-        required = set(family_spec(preset.family).required_components)
-        assert {item.role for item in preset.components} == required
-        if preset.family is ModelFamily.ANIMA:
-            assert preset.prediction is PredictionType.FLOW
-        else:
-            assert preset.prediction is not PredictionType.FLOW
+        spec = family_spec(preset.family)
+        assert {item.role for item in preset.components} == set(spec.required_components)
+        assert preset.prediction in spec.prediction_types
     anima = preset_by_id("anima-base-v1.0")
+    assert anima.prediction is PredictionType.FLOW
     assert {item.role for item in anima.components} == {ComponentRole.QWEN3, ComponentRole.VAE}
     assert preset_by_id("noobai-xl-vpred-1.0").prediction is PredictionType.V_PREDICTION
     with pytest.raises(KeyError):
         preset_by_id("flux-dev")
+
+
+# Catalog YAML ---------------------------------------------------------------------------
+
+_CHECKPOINT = {"path": "model.safetensors", "size": 10, "sha256": "c" * 64}
+
+
+def _catalog_yaml(*presets: dict[str, object], **top: object) -> str:
+    document: dict[str, object] = {
+        "schema_version": 1,
+        "default_preset": "new-sdxl",
+        "groups": [{"id": "sdxl", "label": "SDXL"}, {"id": "anima", "label": "Anima"}],
+        "presets": list(presets),
+    }
+    document.update(top)
+    return yaml.safe_dump(document, allow_unicode=True, sort_keys=False)
+
+
+def _entry(**updates: object) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "id": "new-sdxl",
+        "label": "New SDXL model",
+        "group": "sdxl",
+        "family": "sdxl",
+        "prediction": "epsilon",
+        "summary": "A model added only through the catalog file.",
+        "license": "Test License",
+        "repo": "owner/new-sdxl",
+        "revision": "a" * 40,
+        "files": [_CHECKPOINT],
+    }
+    entry.update(updates)
+    return entry
+
+
+_ANIMA_FILES = [
+    _CHECKPOINT,
+    {"path": "te/qwen.safetensors", "size": 5, "sha256": "d" * 64, "role": "qwen3"},
+    {
+        "path": "vae/vae.safetensors",
+        "size": 5,
+        "sha256": "e" * 64,
+        "role": "vae",
+        "repo": "other/vae-repo",
+        "revision": "f" * 40,
+    },
+]
+
+
+def test_a_new_preset_needs_only_a_catalog_entry() -> None:
+    catalog = parse_base_model_catalog(
+        _catalog_yaml(
+            _entry(
+                id="new-anima", group="anima", family="anima", prediction="flow", files=_ANIMA_FILES
+            ),
+            _entry(recommended=True),
+        )
+    )
+
+    # Presets are grouped in the declared group order even when listed out of order.
+    assert [preset.preset_id for preset in catalog.presets] == ["new-sdxl", "new-anima"]
+    assert catalog.default_preset_id == "new-sdxl"
+    assert catalog.group_labels == {"sdxl": "SDXL", "anima": "Anima"}
+    sdxl = catalog.presets[0]
+    assert sdxl.family is ModelFamily.SDXL and sdxl.recommended
+    assert sdxl.model_card_url == "https://huggingface.co/owner/new-sdxl"
+    assert sdxl.checkpoint.url == (
+        f"https://huggingface.co/owner/new-sdxl/resolve/{'a' * 40}/model.safetensors"
+    )
+    anima = catalog.presets[1]
+    assert anima.prediction is PredictionType.FLOW
+    vae = next(item for item in anima.components if item.role is ComponentRole.VAE)
+    assert (vae.repo_id, vae.revision) == ("other/vae-repo", "f" * 40)
+
+
+@pytest.mark.parametrize(
+    ("presets", "top", "message"),
+    [
+        ((_entry(prediction="flow"),), {}, "supports prediction epsilon, v_prediction"),
+        (
+            (_entry(family="anima", prediction="flow"),),
+            {},
+            "Anima also needs component file",
+        ),
+        (
+            (_entry(files=[_CHECKPOINT, {**_CHECKPOINT, "path": "b.safetensors"}]),),
+            {},
+            "exactly one checkpoint",
+        ),
+        (
+            (_entry(files=[_CHECKPOINT, {**_CHECKPOINT, "role": "vae", "path": "v.safetensors"}]),),
+            {},
+            "does not use component",
+        ),
+        ((_entry(group="flux"),), {}, "unknown group 'flux'"),
+        ((_entry(), _entry()), {}, "duplicate preset id"),
+        ((_entry(),), {"default_preset": "missing"}, "default_preset 'missing'"),
+        ((_entry(family="flux"),), {}, "presets.0.family"),
+        ((_entry(revision="main"),), {}, "presets.0.revision"),
+        ((_entry(files=[{**_CHECKPOINT, "sha256": "XYZ"}]),), {}, "sha256"),
+        ((_entry(files=[{**_CHECKPOINT, "path": "../escape.safetensors"}]),), {}, "relative"),
+        ((_entry(files=[{**_CHECKPOINT, "path": "model.ckpt"}]),), {}, "relative"),
+        ((_entry(repo="not a repo"),), {}, "owner/name"),
+        ((_entry(unknown_key=1),), {}, "unknown_key"),
+        (
+            (_entry(),),
+            {"groups": [{"id": "sdxl", "label": "SDXL"}, {"id": "empty", "label": "E"}]},
+            "group(s) without presets: empty",
+        ),
+    ],
+)
+def test_inconsistent_catalog_entries_are_rejected(
+    presets: tuple[dict[str, object], ...], top: dict[str, object], message: str
+) -> None:
+    with pytest.raises(CatalogError, match=re.escape(message)):
+        parse_base_model_catalog(_catalog_yaml(*presets, **top))
+
+
+def test_catalog_that_is_not_yaml_is_rejected() -> None:
+    with pytest.raises(CatalogError, match="not valid YAML"):
+        parse_base_model_catalog("presets: [unclosed")
 
 
 @dataclass
@@ -107,7 +230,7 @@ def _preset(tmp_path: Path, *contents: bytes) -> tuple[BaseModelPreset, dict[str
     preset = BaseModelPreset(
         preset_id="test",
         label="Test model",
-        group=PresetGroup.ANIMA if len(contents) == 3 else PresetGroup.SDXL,
+        group="anima" if len(contents) == 3 else "sdxl",
         family=ModelFamily.ANIMA if len(contents) == 3 else ModelFamily.SDXL,
         prediction=PredictionType.FLOW if len(contents) == 3 else PredictionType.EPSILON,
         summary="",
